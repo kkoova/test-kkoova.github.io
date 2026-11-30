@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { KeyRound, Lock, LogIn, ShieldCheck, UserCheck } from 'lucide-react';
+import { KeyRound, LogIn, ShieldCheck } from 'lucide-react';
 import { GroupRoster } from '../data/defaultRoster';
 import {
   loginOrRegisterStudent,
@@ -12,6 +12,7 @@ interface StudentLoginPanelProps {
   roster: GroupRoster[];
   accounts: Record<string, StudentAccount>;
   authLoading: boolean;
+  teacherError?: string | null;
   onStudentLoginSuccess: (session: StudentSessionUser) => void;
   onTeacherSignIn: () => void;
 }
@@ -20,6 +21,7 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
   roster,
   accounts,
   authLoading,
+  teacherError = null,
   onStudentLoginSuccess,
   onTeacherSignIn,
 }) => {
@@ -87,9 +89,15 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
         <div className="text-xs font-mono text-[#9ED164]">Авторизация студента</div>
         <h1 className="text-2xl font-bold text-white">Mobile Godot</h1>
         <p className="text-xs text-[#9FB0C0] leading-relaxed">
-          Выберите вашу группу, ФИО и введите пароль. При первом входе пароль сохранится за вами, и другие студенты не смогут зайти под вашим именем.
+          Выберите вашу группу, ФИО и введите пароль. При первом входе придуманный пароль закрепится за вашим именем.
         </p>
       </div>
+
+      {teacherError && (
+        <div className="p-3 rounded-lg border border-[#E5A454]/50 bg-[#251E15] text-xs text-[#F3D3A7]">
+          {teacherError}
+        </div>
+      )}
 
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
@@ -132,43 +140,13 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
             className="w-full bg-[#0F141A] border border-[#344656] rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#9ED164] disabled:opacity-45"
           >
             <option value="">— Выберите ФИО из списка —</option>
-            {studentsInGroup.map((name) => {
-              const id = makeStudentAccountId(selectedGroup, name);
-              const claimed = Boolean(accounts[id]);
-              return (
-                <option key={name} value={name}>
-                  {name} {claimed ? '🔒 (пароль задан)' : '✨ (первый вход)'}
-                </option>
-              );
-            })}
+            {studentsInGroup.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
           </select>
         </div>
-
-        {selectedStudent && (
-          <div
-            className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
-              isExistingAccount
-                ? 'border-[#344656] bg-[#11171D] text-[#B7C5D3]'
-                : 'border-[#5D8247]/70 bg-[#18241C] text-[#CBEF9C]'
-            }`}
-          >
-            {isExistingAccount ? (
-              <>
-                <Lock className="w-4 h-4 text-[#E5A454] shrink-0 mt-0.5" />
-                <span>
-                  Аккаунт уже активирован. Введите пароль, сохранённый при первом входе.
-                </span>
-              </>
-            ) : (
-              <>
-                <UserCheck className="w-4 h-4 text-[#9ED164] shrink-0 mt-0.5" />
-                <span>
-                  Первый вход! Придумайте пароль (от 4 символов) — он навсегда закрепит это ФИО за вами.
-                </span>
-              </>
-            )}
-          </div>
-        )}
 
         <div>
           <label className="block text-xs font-mono text-[#8EA0B0] mb-1.5">
@@ -221,7 +199,7 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
               ? 'Проверка...'
               : isExistingAccount
                 ? 'Войти в аккаунт'
-                : 'Сохранить пароль и войти'}
+                : 'Создать пароль и войти'}
           </span>
         </button>
       </form>

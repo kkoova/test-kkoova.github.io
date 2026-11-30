@@ -12,11 +12,13 @@ import {
   Layers,
   Presentation,
   Save,
+  Send,
   Sparkles,
   UserCheck,
   X,
 } from 'lucide-react';
 import { GroupRoster } from '../data/defaultRoster';
+import { LabSubmission, submitLabWork } from '../services/courseService';
 import {
   computeStudentSemesterSummary,
   formatGradeValue,
@@ -370,6 +372,7 @@ interface ProjectGuideViewProps {
   guide: ProjectGuideConfig;
   gradebook: GradebookConfig;
   roster: GroupRoster[];
+  labSubmissions?: LabSubmission[];
   isAdmin: boolean;
   defaultStudentHint?: string | null;
   lockedStudent?: { group: string; studentName: string } | null;
@@ -423,6 +426,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
   guide,
   gradebook,
   roster,
+  labSubmissions = [],
   isAdmin,
   defaultStudentHint,
   lockedStudent = null,
@@ -452,6 +456,94 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
     () => computeStudentSemesterSummary(studentRecord, gradebook),
     [studentRecord, gradebook]
   );
+
+  const studentGradeBreakdown = useMemo(() => {
+    const counts = { g5: 0, g4: 0, g3: 0, g2: 0, gPass: 0 };
+    const allVals: GradeValue[] = [
+      ...studentRecord.labs,
+      studentRecord.midtermTest,
+      studentSummary.needsFinalTest === true ? studentRecord.finalTest : null,
+      studentRecord.projectDefense,
+    ];
+    for (const v of allVals) {
+      if (v === 5) counts.g5 += 1;
+      else if (v === 4) counts.g4 += 1;
+      else if (v === 3) counts.g3 += 1;
+      else if (v === 2) counts.g2 += 1;
+      else if (v === 'pass') counts.gPass += 1;
+    }
+    return counts;
+  }, [studentRecord, studentSummary.needsFinalTest]);
+
+  const studentSubmissionMap = useMemo(() => {
+    const map = new Map<string, LabSubmission>();
+    if (!selectedGroup || !selectedStudent) return map;
+    for (const item of labSubmissions) {
+      if (item.group === selectedGroup && item.studentName === selectedStudent) {
+        map.set(item.workKey, item);
+      }
+    }
+    return map;
+  }, [labSubmissions, selectedGroup, selectedStudent]);
+
+  const [workKey, setWorkKey] = useState<string>('lab_1');
+  const [workUrl, setWorkUrl] = useState<string>('');
+  const [workNote, setWorkNote] = useState<string>('');
+  const [workInMmis, setWorkInMmis] = useState<boolean>(false);
+  const [submittingWork, setSubmittingWork] = useState<boolean>(false);
+  const [workSubmitMsg, setWorkSubmitMsg] = useState<string | null>(null);
+  const [workSubmitErr, setWorkSubmitErr] = useState<string | null>(null);
+
+  const workOptions = useMemo(() => {
+    const list = Array.from({ length: labsTotal }, (_, i) => ({
+      key: `lab_${i + 1}`,
+      label: `Лабораторная №${i + 1}`,
+    }));
+    list.push({ key: 'project_defense', label: 'Предзащита проекта' });
+    return list;
+  }, [labsTotal]);
+
+  const selectWorkForSubmit = (nextKey: string) => {
+    setWorkKey(nextKey);
+    const existing = studentSubmissionMap.get(nextKey);
+    setWorkUrl(existing?.submissionUrl || '');
+    setWorkNote(existing?.note || '');
+    setWorkInMmis(Boolean(existing?.submittedInMmis));
+    setWorkSubmitMsg(null);
+    setWorkSubmitErr(null);
+  };
+
+  const handleSubmitWork = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lockedStudent) return;
+    setWorkSubmitErr(null);
+    setWorkSubmitMsg(null);
+    const trimmedUrl = workUrl.trim();
+    if (!trimmedUrl && !workInMmis) {
+      setWorkSubmitErr('Укажите ссылку на работу или отметьте, что сдали в ММИС / на паре.');
+      return;
+    }
+    if (trimmedUrl && !/^https?:\/\/.+/i.test(trimmedUrl)) {
+      setWorkSubmitErr('Ссылка должна начинаться с http:// или https://.');
+      return;
+    }
+    const opt = workOptions.find((o) => o.key === workKey) || workOptions[0];
+    setSubmittingWork(true);
+    try {
+      await submitLabWork({
+        group: lockedStudent.group,
+        studentName: lockedStudent.studentName,
+        workKey: opt.key,
+        workLabel: opt.label,
+        submissionUrl: trimmedUrl,
+        submittedInMmis: workInMmis,
+        note: workNote,
+      });
+      setWorkSubmitMsg(`${opt.label} отправлена преподавателю на проверку.`);
+    } finally {
+      setSubmittingWork(false);
+    }
+  };
 
   const groupDefenseInfo = selectedGroup ? guide.groupDates?.[selectedGroup] : undefined;
 
@@ -803,22 +895,57 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
             </div>
 
             {/* 6 Labs Breakdown */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs font-mono text-[#8EA0B0]">
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#8EA0B0]">
                 <span>Лабораторные работы ({studentSummary.labsCompleted} из {labsTotal})</span>
+                <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                  <span>Оценок:</span>
+                  <span className="px-2 py-0.5 rounded bg-[#1D2D21] border border-[#4E7A45] text-[#CBEF9C]">
+                    5: {studentGradeBreakdown.g5}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[#172634] border border-[#396187] text-[#9ED3FF]">
+                    4: {studentGradeBreakdown.g4}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[#261E14] border border-[#78572D] text-[#F3D3A7]">
+                    3: {studentGradeBreakdown.g3}
+                  </span>
+                  {studentGradeBreakdown.gPass > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-[#1D2D21] border border-[#4E7A45] text-[#CBEF9C]">
+                      Зч: {studentGradeBreakdown.gPass}
+                    </span>
+                  )}
+                  {studentGradeBreakdown.g2 > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[#FFB8BE]">
+                      2: {studentGradeBreakdown.g2}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
-                {studentRecord.labs.map((val, idx) => (
-                  <div
-                    key={idx}
-                    className={`p-3 rounded-lg border text-center space-y-1 ${gradeBadgeClasses(val)}`}
-                  >
-                    <div className="text-[11px] font-mono opacity-80">Лаб {idx + 1}</div>
-                    <div className="text-base font-bold font-mono tabular-nums">
-                      {formatGradeValue(val)}
-                    </div>
-                  </div>
-                ))}
+                {studentRecord.labs.map((val, idx) => {
+                  const sub = studentSubmissionMap.get(`lab_${idx + 1}`);
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => lockedStudent && selectWorkForSubmit(`lab_${idx + 1}`)}
+                      className={`p-3 rounded-lg border text-center space-y-1 transition-colors ${
+                        lockedStudent ? 'cursor-pointer hover:border-[#9ED164]' : ''
+                      } ${gradeBadgeClasses(val)}`}
+                    >
+                      <div className="text-[11px] font-mono opacity-80">Лаб {idx + 1}</div>
+                      <div className="text-base font-bold font-mono tabular-nums">
+                        {formatGradeValue(val)}
+                      </div>
+                      {val === null && sub?.status === 'pending' && (
+                        <div className="text-[10px] font-mono text-[#E5A454]">На проверке</div>
+                      )}
+                      {val === null && sub?.status === 'returned' && (
+                        <div className="text-[10px] font-mono text-[#FFB8BE]">Доработать</div>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -884,6 +1011,94 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                 <strong className="text-[#9ED164]">Комментарий преподавателя: </strong>
                 {studentRecord.note}
               </div>
+            )}
+
+            {/* Streamlined Student Work Submission Card */}
+            {lockedStudent && (
+              <form
+                onSubmit={handleSubmitWork}
+                className="p-4 rounded-xl border border-[#2C3F34] bg-[#111815] space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-mono text-[#9ED164]">
+                      Быстрая сдача лабораторной или предзащиты
+                    </div>
+                    <div className="text-[11px] text-[#9FB0C0]">
+                      Отправьте ссылку или отметьте загрузку в ММИС — преподаватель увидит это прямо в ведомости.
+                    </div>
+                  </div>
+                  {studentSubmissionMap.get(workKey)?.status === 'pending' && (
+                    <span className="px-2.5 py-1 rounded border border-[#E5A454]/50 bg-[#251E15] text-[11px] font-mono text-[#F3D3A7]">
+                      На проверке
+                    </span>
+                  )}
+                  {studentSubmissionMap.get(workKey)?.status === 'returned' && (
+                    <span className="px-2.5 py-1 rounded border border-[#7D3A42] bg-[#2D181B] text-[11px] font-mono text-[#FFB8BE]">
+                      На доработке
+                    </span>
+                  )}
+                </div>
+
+                {studentSubmissionMap.get(workKey)?.status === 'returned' &&
+                  studentSubmissionMap.get(workKey)?.teacherComment && (
+                    <div className="p-2.5 rounded border border-[#7D3A42] bg-[#2D181B] text-xs text-[#FFB8BE]">
+                      Замечание преподавателя:{' '}
+                      {studentSubmissionMap.get(workKey)?.teacherComment}
+                    </div>
+                  )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <select
+                    value={workKey}
+                    onChange={(e) => selectWorkForSubmit(e.target.value)}
+                    className="sm:col-span-4 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                  >
+                    {workOptions.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="url"
+                    value={workUrl}
+                    onChange={(e) => setWorkUrl(e.target.value)}
+                    placeholder="Ссылка на GitHub / облако / видео (https://...)"
+                    className="sm:col-span-8 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                  <label className="sm:col-span-5 flex items-center gap-2 text-xs text-[#D7E0E8] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={workInMmis}
+                      onChange={(e) => setWorkInMmis(e.target.checked)}
+                      className="accent-[#9ED164] w-4 h-4 rounded"
+                    />
+                    <span>Также загружено в ММИС / сдано на паре</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={workNote}
+                    onChange={(e) => setWorkNote(e.target.value)}
+                    placeholder="Комментарий (необязательно)"
+                    className="sm:col-span-4 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingWork}
+                    className="sm:col-span-3 py-2 px-3 rounded-md bg-[#9ED164] text-[#111912] text-xs font-semibold hover:bg-[#B4E07F] transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{submittingWork ? 'Отправка...' : 'Отправить'}</span>
+                  </button>
+                </div>
+
+                {workSubmitErr && <div className="text-xs text-[#FFB8BE]">{workSubmitErr}</div>}
+                {workSubmitMsg && <div className="text-xs text-[#9ED164]">{workSubmitMsg}</div>}
+              </form>
             )}
           </div>
         )}

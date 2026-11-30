@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { db } from '../firebase';
+import type { GradeValue } from './telemetryService';
 
 export interface Mission {
   id: string;
@@ -153,6 +154,7 @@ const LOCAL_FEEDBACK_KEY = 'mobile_godot_local_feedback_v1';
 const LOCAL_MISSIONS_KEY = 'mobile_godot_custom_missions_v1';
 const LOCAL_DOCS_KEY = 'mobile_godot_custom_docs_v1';
 const LOCAL_BONUS_KEY = 'mobile_godot_bonus_submissions_v1';
+const LOCAL_LAB_SUBMISSIONS_KEY = 'mobile_godot_lab_submissions_v1';
 const LOCAL_BONUS_CONFIG_KEY = 'mobile_godot_bonus_config_v1';
 const LOCAL_WHEEL_SPINS_KEY = 'mobile_godot_wheel_spins_v1';
 const COURSE_CHANNEL_NAME = 'mobile_godot_course_sync_v1';
@@ -513,6 +515,176 @@ export async function deleteBonusSubmission(id: string): Promise<void> {
   getCourseChannel()?.postMessage({ kind: 'bonus_update', items: local });
   try {
     await deleteDoc(doc(db, 'godot_bonus_submissions', id));
+  } catch {
+    // ignore
+  }
+}
+
+export interface LabSubmission {
+  id: string;
+  studentName: string;
+  group: string;
+  workKey: string;
+  workLabel: string;
+  submissionUrl: string;
+  submittedInMmis?: boolean;
+  note: string;
+  status: 'pending' | 'graded' | 'returned';
+  assignedGrade?: GradeValue;
+  teacherComment?: string;
+  submittedAtMs: number;
+  reviewedAtMs?: number | null;
+}
+
+export function makeLabSubmissionId(group: string, studentName: string, workKey: string): string {
+  const raw = `${group.trim()}::${studentName.trim()}::${workKey.trim()}`;
+  const bytes = new TextEncoder().encode(raw);
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `labsub_${hex}`;
+}
+
+export async function submitLabWork(params: {
+  group: string;
+  studentName: string;
+  workKey: string;
+  workLabel: string;
+  submissionUrl: string;
+  submittedInMmis?: boolean;
+  note?: string;
+}): Promise<LabSubmission> {
+  const now = Date.now();
+  const id = makeLabSubmissionId(params.group, params.studentName, params.workKey);
+  const record: LabSubmission = {
+    id,
+    group: params.group.trim(),
+    studentName: params.studentName.trim(),
+    workKey: params.workKey.trim(),
+    workLabel: params.workLabel.trim(),
+    submissionUrl: params.submissionUrl.trim(),
+    submittedInMmis: Boolean(params.submittedInMmis),
+    note: (params.note || '').trim(),
+    status: 'pending',
+    assignedGrade: null,
+    teacherComment: '',
+    submittedAtMs: now,
+    reviewedAtMs: null,
+  };
+
+  const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY).filter((x) => x.id !== id);
+  const nextLocal = [record, ...local].sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+  writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, nextLocal);
+  getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
+
+  try {
+    await setDoc(doc(db, 'godot_lab_submissions', id), record);
+  } catch (err) {
+    console.warn('Firestore lab submission failed, saved locally:', err);
+  }
+
+  return record;
+}
+
+export function subscribeLabSubmissions(
+  onUpdate: (items: LabSubmission[]) => void
+): () => void {
+  onUpdate(readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY));
+
+  const q = query(
+    collection(db, 'godot_lab_submissions'),
+    orderBy('submittedAtMs', 'desc'),
+    limit(250)
+  );
+  const unsubFirestore = onSnapshot(
+    q,
+    (snap) => {
+      const remote = snap.docs.map((d) => d.data() as LabSubmission);
+      const map = new Map<string, LabSubmission>();
+      for (const l of readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY)) map.set(l.id, l);
+      for (const r of remote) {
+        const prev = map.get(r.id);
+        const rTime = Math.max(r.reviewedAtMs || 0, r.submittedAtMs || 0);
+        const pTime = prev ? Math.max(prev.reviewedAtMs || 0, prev.submittedAtMs || 0) : 0;
+        if (!prev || rTime >= pTime) map.set(r.id, r);
+      }
+      const merged = Array.from(map.values()).sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+      writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, merged);
+      onUpdate(merged);
+    },
+    () => {
+      onUpdate(readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY));
+    }
+  );
+
+  const ch = getCourseChannel();
+  const handleChannel = (ev: MessageEvent) => {
+    if (ev.data?.kind === 'lab_submissions_update' && Array.isArray(ev.data.items)) {
+      onUpdate(ev.data.items);
+    }
+  };
+  ch?.addEventListener('message', handleChannel);
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key === LOCAL_LAB_SUBMISSIONS_KEY) {
+      onUpdate(readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY));
+    }
+  };
+  window.addEventListener('storage', handleStorage);
+
+  return () => {
+    unsubFirestore();
+    ch?.removeEventListener('message', handleChannel);
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
+export async function reviewLabSubmission(
+  id: string,
+  patch: {
+    status: 'graded' | 'returned' | 'pending';
+    assignedGrade?: GradeValue;
+    teacherComment?: string;
+  }
+): Promise<void> {
+  const now = Date.now();
+  const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY);
+  const nextLocal = local.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          status: patch.status,
+          assignedGrade: patch.assignedGrade ?? null,
+          teacherComment: patch.teacherComment ?? item.teacherComment ?? '',
+          reviewedAtMs: now,
+        }
+      : item
+  );
+  writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, nextLocal);
+  getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
+
+  try {
+    await setDoc(
+      doc(db, 'godot_lab_submissions', id),
+      {
+        status: patch.status,
+        assignedGrade: patch.assignedGrade ?? null,
+        teacherComment: patch.teacherComment ?? '',
+        reviewedAtMs: now,
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('Firestore lab review failed, saved locally:', err);
+  }
+}
+
+export async function deleteLabSubmission(id: string): Promise<void> {
+  const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY).filter((x) => x.id !== id);
+  writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, local);
+  getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: local });
+  try {
+    await deleteDoc(doc(db, 'godot_lab_submissions', id));
   } catch {
     // ignore
   }

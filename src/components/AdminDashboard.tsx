@@ -33,10 +33,13 @@ import { Question, QUESTIONS as DEFAULT_QUESTIONS } from '../data/questions';
 import {
   BonusSubmission,
   deleteBonusSubmission,
+  deleteLabSubmission,
   FeedbackEntry,
   GlobalTimerState,
+  LabSubmission,
   LessonData,
   Mission,
+  reviewLabSubmission,
   stopGlobalTimer,
   triggerGlobalTimer,
   WheelSpinRecord,
@@ -50,11 +53,11 @@ import {
   computeStudentSemesterSummary,
   formatGradeValue,
   formatScheduledDateRu,
+  getSessionEffectiveGrade5,
   GradebookConfig,
   GradeValue,
   makeGradebookKey,
   normalizeStudentRecord,
-  percentageToGrade5,
   ProjectGuideConfig,
   removeSession,
   saveGradebook,
@@ -66,6 +69,7 @@ import {
   StudentSession,
   SyncStatus,
   TestDefinition,
+  updateSessionGrade,
   ViolationEvent,
 } from '../services/telemetryService';
 import { QuestionEditorModal } from './QuestionEditorModal';
@@ -82,6 +86,7 @@ interface AdminDashboardProps {
   gradebook: GradebookConfig;
   allFeedback: FeedbackEntry[];
   bonusSubmissions: BonusSubmission[];
+  labSubmissions: LabSubmission[];
   wheelSpins: WheelSpinRecord[];
   studentAccounts: Record<string, StudentAccount>;
   missions: Mission[];
@@ -106,6 +111,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   gradebook,
   allFeedback,
   bonusSubmissions,
+  labSubmissions,
   wheelSpins,
   studentAccounts,
   missions,
@@ -162,6 +168,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [gradebookGroupId, setGradebookGroupId] = useState<string>(roster[0]?.id || '');
   const [gradebookSearch, setGradebookSearch] = useState<string>('');
   const [gradebookMsg, setGradebookMsg] = useState<string | null>(null);
+  const [submissionFilter, setSubmissionFilter] = useState<'pending' | 'all'>('pending');
+  const [returningSubId, setReturningSubId] = useState<string | null>(null);
+  const [returnComment, setReturnComment] = useState<string>('');
+  const [batchColKey, setBatchColKey] = useState<string>('lab_0');
+  const [batchGradeVal, setBatchGradeVal] = useState<string>('5');
+
+  // Test score edit state inside Student Detail Modal
+  const [modalScoreDraft, setModalScoreDraft] = useState<string>('');
 
   const allQuestionSections = useMemo(
     () => Array.from(new Set(questions.map((q) => q.section))),
@@ -437,8 +451,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const matched = studentSessions
           .filter((s) => (s.testId || 'godot-core-1') === gradebook.midtermTestId)
           .sort((a, b) => (b.percentage ?? 0) - (a.percentage ?? 0))[0];
-        if (matched && matched.percentage !== null) {
-          rec.midtermTest = percentageToGrade5(matched.percentage);
+        const g5 = matched ? getSessionEffectiveGrade5(matched) : null;
+        if (g5 !== null) {
+          rec.midtermTest = g5;
           changed = true;
         }
       }
@@ -446,16 +461,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const matched = studentSessions
           .filter((s) => (s.testId || 'godot-core-1') === gradebook.finalTestId)
           .sort((a, b) => (b.percentage ?? 0) - (a.percentage ?? 0))[0];
-        if (matched && matched.percentage !== null) {
-          rec.finalTest = percentageToGrade5(matched.percentage);
+        const g5 = matched ? getSessionEffectiveGrade5(matched) : null;
+        if (g5 !== null) {
+          rec.finalTest = g5;
           changed = true;
         }
       }
 
       if (!gradebook.midtermTestId && !gradebook.finalTestId) {
         const best = studentSessions.sort((a, b) => (b.percentage ?? 0) - (a.percentage ?? 0))[0];
-        if (best && best.percentage !== null) {
-          rec.midtermTest = percentageToGrade5(best.percentage);
+        const g5 = best ? getSessionEffectiveGrade5(best) : null;
+        if (g5 !== null) {
+          rec.midtermTest = g5;
           changed = true;
         }
       }
@@ -473,6 +490,144 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         : 'Подходящих завершённых тестов для этой группы пока нет.'
     );
   };
+
+  const handleCopyGradebookTsv = async () => {
+    if (!activeGradebookGroup) return;
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const labHeaders = Array.from({ length: labsTotal }, (_, i) => `Л${i + 1}`);
+    const headers = [
+      'Студент',
+      ...labHeaders,
+      'Промеж.',
+      'Посещ.%',
+      'Итоговый тест',
+      'Предзащита',
+      'Итог',
+    ];
+    const rows = activeGradebookGroup.students.map((st) => {
+      const rec = normalizeStudentRecord(
+        gradebook.records[makeGradebookKey(activeGradebookGroup.name, st)],
+        labsTotal
+      );
+      const sum = computeStudentSemesterSummary(rec, gradebook);
+      return [
+        st,
+        ...rec.labs.map((l) => formatGradeValue(l)),
+        formatGradeValue(rec.midtermTest),
+        rec.attendance !== null ? `${rec.attendance}%` : '—',
+        sum.needsFinalTest === false ? 'Освобождён' : formatGradeValue(rec.finalTest),
+        formatGradeValue(rec.projectDefense),
+        sum.semesterGradeShort,
+      ];
+    });
+    const tsv = [headers, ...rows].map((r) => r.join('\t')).join('\n');
+    try {
+      await navigator.clipboard.writeText(tsv);
+      setGradebookMsg('Таблица скопирована — можно вставить прямо в Excel или ММИС.');
+    } catch {
+      setGradebookMsg('Не удалось скопировать в буфер — используйте кнопку CSV группы.');
+    }
+    window.setTimeout(() => setGradebookMsg(null), 4000);
+  };
+
+  const handleBatchFillEmptyColumn = async () => {
+    if (!activeGradebookGroup) return;
+    const parsedVal = parseGradeSelect(batchGradeVal);
+    if (parsedVal === null) return;
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const nextRecords = { ...gradebook.records };
+    let changedCount = 0;
+
+    for (const studentName of activeGradebookGroup.students) {
+      const key = makeGradebookKey(activeGradebookGroup.name, studentName);
+      const rec = normalizeStudentRecord(nextRecords[key], labsTotal);
+      let updated = false;
+      if (batchColKey.startsWith('lab_')) {
+        const idx = Number(batchColKey.replace('lab_', ''));
+        if (idx >= 0 && idx < labsTotal && rec.labs[idx] === null) {
+          const nextLabs = [...rec.labs];
+          nextLabs[idx] = parsedVal;
+          rec.labs = nextLabs;
+          updated = true;
+        }
+      } else if (batchColKey === 'midterm' && rec.midtermTest === null && parsedVal !== 'pass') {
+        rec.midtermTest = parsedVal;
+        updated = true;
+      } else if (batchColKey === 'defense' && rec.projectDefense === null) {
+        rec.projectDefense = parsedVal;
+        updated = true;
+      }
+      if (updated) {
+        nextRecords[key] = rec;
+        changedCount++;
+      }
+    }
+
+    await persistGradebook(
+      { ...gradebook, records: nextRecords },
+      changedCount > 0
+        ? `Оценка «${formatGradeValue(parsedVal)}» выставлена ${changedCount} студентам с пустой ячейкой.`
+        : 'У всех студентов группы в этом столбце уже стоят оценки.'
+    );
+  };
+
+  const handleGradeLabSubmission = async (sub: LabSubmission, grade: GradeValue) => {
+    await reviewLabSubmission(sub.id, {
+      status: 'graded',
+      assignedGrade: grade,
+      teacherComment: '',
+    });
+    await updateStudentGradeField(sub.group, sub.studentName, (prev) => {
+      if (sub.workKey.startsWith('lab_')) {
+        const idx = Number(sub.workKey.replace('lab_', '')) - 1;
+        if (idx >= 0 && idx < prev.labs.length) {
+          const nextLabs = [...prev.labs];
+          nextLabs[idx] = grade;
+          return { ...prev, labs: nextLabs };
+        }
+      } else if (sub.workKey === 'project_defense') {
+        return { ...prev, projectDefense: grade };
+      }
+      return prev;
+    });
+    setGradebookMsg(
+      `${sub.studentName} (${sub.workLabel}): выставлена оценка «${formatGradeValue(grade)}» и занесена в ведомость.`
+    );
+    window.setTimeout(() => setGradebookMsg(null), 4000);
+  };
+
+  const pendingLabCount = useMemo(
+    () => labSubmissions.filter((s) => s.status === 'pending').length,
+    [labSubmissions]
+  );
+
+  const visibleLabSubmissions = useMemo(() => {
+    return labSubmissions.filter((s) => {
+      if (submissionFilter === 'pending' && s.status !== 'pending') return false;
+      return true;
+    });
+  }, [labSubmissions, submissionFilter]);
+
+  const groupGradeSummary = useMemo(() => {
+    const counts = { g5: 0, g4: 0, g3: 0, gPass: 0, gDebt: 0, gNone: 0 };
+    if (!activeGradebookGroup) return counts;
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    for (const st of activeGradebookGroup.students) {
+      const rec = normalizeStudentRecord(
+        gradebook.records[makeGradebookKey(activeGradebookGroup.name, st)],
+        labsTotal
+      );
+      const sum = computeStudentSemesterSummary(rec, gradebook);
+      if (sum.semesterGradeShort === '5') counts.g5 += 1;
+      else if (sum.semesterGradeShort === '4') counts.g4 += 1;
+      else if (sum.semesterGradeShort === '3') counts.g3 += 1;
+      else if (sum.semesterGradeShort === 'Зачёт') counts.gPass += 1;
+      else if (sum.semesterGradeShort === 'Долг' || sum.semesterGradeShort === '2' || sum.semesterGradeShort === 'Незачёт')
+        counts.gDebt += 1;
+      else counts.gNone += 1;
+    }
+    return counts;
+  }, [activeGradebookGroup, gradebook]);
 
   const handleExportGradebookCsv = () => {
     if (!activeGradebookGroup) return;
@@ -561,8 +716,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )
         : null;
     const totalViolations = filteredSessions.reduce((acc, s) => acc + s.violationsCount, 0);
-    return { active, completedCount: completed.length, avgScore, totalViolations };
+    let g5 = 0;
+    let g4 = 0;
+    let g3 = 0;
+    let g2 = 0;
+    for (const s of completed) {
+      const g = getSessionEffectiveGrade5(s);
+      if (g === 5) g5 += 1;
+      else if (g === 4) g4 += 1;
+      else if (g === 3) g3 += 1;
+      else if (g === 2) g2 += 1;
+    }
+    return { active, completedCount: completed.length, avgScore, totalViolations, g5, g4, g3, g2 };
   }, [filteredSessions]);
+
+  const handleChangeTestSessionGrade = async (
+    session: StudentSession,
+    grade5: 2 | 3 | 4 | 5,
+    customScore?: number | null
+  ) => {
+    const nextScore = customScore !== undefined ? customScore : session.score;
+    const nextPct =
+      customScore !== undefined && customScore !== null && session.totalQuestions > 0
+        ? Math.round((customScore / session.totalQuestions) * 100)
+        : session.percentage;
+    const updated = await updateSessionGrade(session, {
+      grade5,
+      score: nextScore,
+      percentage: nextPct,
+    });
+    if (selectedSession?.id === session.id) {
+      setSelectedSession(updated);
+    }
+  };
 
   const exportCsv = () => {
     const headers = [
@@ -761,13 +947,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('course')}
-              className={`py-3.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              className={`py-3.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
                 activeTab === 'course'
                   ? 'border-[#9ED164] text-[#9ED164]'
                   : 'border-transparent text-[#8EA0B0] hover:text-white'
               }`}
             >
-              Ведомость, зачёт и таймер
+              <span>Ведомость, зачёт и сдачи</span>
+              {pendingLabCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-[#E5A454] text-[#1A1308] text-[10px] font-mono font-bold tabular-nums">
+                  {pendingLabCount}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -884,6 +1075,27 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
               </div>
             </div>
 
+            {/* Grade Breakdown Strip */}
+            <div className="p-4 rounded-xl border border-[#24303C] bg-[#141B23] flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs font-mono text-[#8EA0B0]">
+                Распределение оценок по тесту (завершено: {stats.completedCount})
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                <span className="px-2.5 py-1 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]">
+                  «5» Отлично: <strong>{stats.g5}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded border border-[#396187] bg-[#172634] text-[#9ED3FF]">
+                  «4» Хорошо: <strong>{stats.g4}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded border border-[#78572D] bg-[#261E14] text-[#F3D3A7]">
+                  «3» Удовлетв.: <strong>{stats.g3}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded border border-[#7D3A42] bg-[#2D181B] text-[#FFB8BE]">
+                  «2» Не зачтено: <strong>{stats.g2}</strong>
+                </span>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="relative">
@@ -957,6 +1169,7 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                         <th className="py-3 px-4 font-medium">Статус</th>
                         <th className="py-3 px-4 font-medium text-right">Прогресс</th>
                         <th className="py-3 px-4 font-medium text-right">Результат</th>
+                        <th className="py-3 px-4 font-medium text-center">Оценка</th>
                         <th className="py-3 px-4 font-medium text-right">Нарушения</th>
                         <th className="py-3 px-4 font-medium text-right">Действия</th>
                       </tr>
@@ -964,80 +1177,129 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                     <tbody className="divide-y divide-[#1F2A35] text-xs">
                       {filteredSessions.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-12 text-center text-[#7C8D9C]">
+                          <td colSpan={8} className="py-12 text-center text-[#7C8D9C]">
                             Нет данных по выбранным фильтрам.
                           </td>
                         </tr>
                       ) : (
-                        filteredSessions.map((s) => (
-                          <tr
-                            key={s.id}
-                            onClick={() => setSelectedSession(s)}
-                            className="hover:bg-[#1C2632] transition-colors cursor-pointer"
-                          >
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-white">{s.studentName}</div>
-                              {s.testTitle && (
-                                <div className="text-[11px] text-[#7C8D9C] truncate max-w-[200px]">
-                                  {s.testTitle}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3 px-4 text-[#9FB0C0]">{s.group}</td>
-                            <td className="py-3 px-4">
-                              {s.status === 'violation_paused' && (
-                                <span className="inline-flex items-center gap-1 text-[#FFB8BE] font-medium">
-                                  <AlertTriangle className="w-3.5 h-3.5 text-[#E06C75]" />
-                                  Нарушение
-                                </span>
-                              )}
-                              {s.status === 'in_progress' && (
-                                <span className="text-[#7CC4FA] font-medium">В процессе</span>
-                              )}
-                              {s.status === 'completed' && (
-                                <span className="text-[#9ED164] font-medium">
-                                  {s.timedOut ? 'Завершил (таймер)' : 'Завершил'}
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-[#D7E0E8]">
-                              {s.currentQuestion}/{s.totalQuestions}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                              {s.percentage !== null ? (
-                                <span
-                                  className={
-                                    s.percentage >= 50 ? 'text-[#9ED164]' : 'text-[#E06C75]'
-                                  }
-                                >
-                                  {s.score}/{s.totalQuestions} ({s.percentage}%)
-                                </span>
-                              ) : (
-                                <span className="text-[#6C7E8E]">—</span>
-                              )}
-                            </td>
-                            <td
-                              className={`py-3 px-4 text-right font-mono tabular-nums font-bold ${
-                                s.violationsCount > 0 ? 'text-[#E06C75]' : 'text-[#8EA0B0]'
-                              }`}
+                        filteredSessions.map((s) => {
+                          const effGrade = getSessionEffectiveGrade5(s);
+                          return (
+                            <tr
+                              key={s.id}
+                              onClick={() => {
+                                setSelectedSession(s);
+                                setModalScoreDraft(s.score !== null ? String(s.score) : '');
+                              }}
+                              className="hover:bg-[#1C2632] transition-colors cursor-pointer"
                             >
-                              {s.violationsCount}
-                            </td>
-                            <td
-                              className="py-3 px-4 text-right"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => removeSession(s.id)}
-                                title="Удалить запись"
-                                className="p-1.5 rounded text-[#7C8D9C] hover:text-[#E06C75] hover:bg-[#2D181B] transition-colors cursor-pointer"
+                              <td className="py-3 px-4">
+                                <div className="font-semibold text-white">{s.studentName}</div>
+                                {s.testTitle && (
+                                  <div className="text-[11px] text-[#7C8D9C] truncate max-w-[200px]">
+                                    {s.testTitle}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-[#9FB0C0]">{s.group}</td>
+                              <td className="py-3 px-4">
+                                {s.status === 'violation_paused' && (
+                                  <span className="inline-flex items-center gap-1 text-[#FFB8BE] font-medium">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-[#E06C75]" />
+                                    Нарушение
+                                  </span>
+                                )}
+                                {s.status === 'in_progress' && (
+                                  <span className="text-[#7CC4FA] font-medium">В процессе</span>
+                                )}
+                                {s.status === 'completed' && (
+                                  <span className="text-[#9ED164] font-medium">
+                                    {s.timedOut ? 'Завершил (таймер)' : 'Завершил'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums text-[#D7E0E8]">
+                                {s.currentQuestion}/{s.totalQuestions}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
+                                {s.percentage !== null ? (
+                                  <span
+                                    className={
+                                      s.percentage >= 50 ? 'text-[#9ED164]' : 'text-[#E06C75]'
+                                    }
+                                  >
+                                    {s.score}/{s.totalQuestions} ({s.percentage}%)
+                                  </span>
+                                ) : (
+                                  <span className="text-[#6C7E8E]">—</span>
+                                )}
+                              </td>
+                              <td
+                                className="py-3 px-4 text-center"
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))
+                                {s.status === 'completed' ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <select
+                                      value={effGrade ?? ''}
+                                      onChange={(e) => {
+                                        const val = Number(e.target.value) as 2 | 3 | 4 | 5;
+                                        if (val === 2 || val === 3 || val === 4 || val === 5) {
+                                          void handleChangeTestSessionGrade(s, val);
+                                        }
+                                      }}
+                                      title="Нажмите, чтобы изменить оценку за тест"
+                                      className={`rounded border px-2 py-1 text-xs font-mono font-bold cursor-pointer focus:outline-none focus:border-[#9ED164] ${
+                                        effGrade === 5
+                                          ? 'bg-[#1D2D21] border-[#4E7A45] text-[#CBEF9C]'
+                                          : effGrade === 4
+                                            ? 'bg-[#172634] border-[#396187] text-[#9ED3FF]'
+                                            : effGrade === 3
+                                              ? 'bg-[#261E14] border-[#78572D] text-[#F3D3A7]'
+                                              : 'bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                      }`}
+                                    >
+                                      <option value={5}>5</option>
+                                      <option value={4}>4</option>
+                                      <option value={3}>3</option>
+                                      <option value={2}>2</option>
+                                    </select>
+                                    {s.gradeEditedByTeacher && (
+                                      <span
+                                        title="Оценка скорректирована преподавателем"
+                                        className="text-[10px] font-mono text-[#E5A454]"
+                                      >
+                                        ред.
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-[#6C7E8E] font-mono">—</span>
+                                )}
+                              </td>
+                              <td
+                                className={`py-3 px-4 text-right font-mono tabular-nums font-bold ${
+                                  s.violationsCount > 0 ? 'text-[#E06C75]' : 'text-[#8EA0B0]'
+                                }`}
+                              >
+                                {s.violationsCount}
+                              </td>
+                              <td
+                                className="py-3 px-4 text-right"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => removeSession(s.id)}
+                                  title="Удалить запись"
+                                  className="p-1.5 rounded text-[#7C8D9C] hover:text-[#E06C75] hover:bg-[#2D181B] transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
@@ -1430,9 +1692,174 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
           </div>
         )}
 
-        {/* TAB 2: Winter Semester Gradebook, Attendance, Defense Dates & Classroom Timer */}
+        {/* TAB 2: Winter Semester Gradebook, Lab Submissions Queue, Attendance, Defense Dates & Classroom Timer */}
         {activeTab === 'course' && (
           <div className="space-y-6">
+            {/* Streamlined Lab & Project Submissions Review Queue */}
+            <div className="rounded-xl border border-[#2E4235] bg-[#151D19] overflow-hidden">
+              <div className="p-5 border-b border-[#24322B] flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-mono text-[#9ED164] mb-1">
+                    <span>Очередь сдачи работ (вместо/вместе с ММИС)</span>
+                    {pendingLabCount > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#E5A454] text-[#1A1308] text-[10px] font-bold tabular-nums">
+                        На проверке: {pendingLabCount}
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="text-base font-bold text-white">
+                    Приём лабораторных и предзащиты в 1 клик
+                  </h2>
+                  <p className="text-xs text-[#9FB0C0] mt-0.5">
+                    Студенты отправляют ссылки или отметку «Загружено в ММИС» прямо из миссий — оценка сразу попадает в ведомость ниже.
+                  </p>
+                </div>
+
+                <div className="inline-flex p-1 rounded-lg bg-[#101613] border border-[#26352C]">
+                  <button
+                    type="button"
+                    onClick={() => setSubmissionFilter('pending')}
+                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                      submissionFilter === 'pending'
+                        ? 'bg-[#25362B] text-[#CBEF9C]'
+                        : 'text-[#8EA0B0] hover:text-white'
+                    }`}
+                  >
+                    На проверке ({pendingLabCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubmissionFilter('all')}
+                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                      submissionFilter === 'all'
+                        ? 'bg-[#25362B] text-[#CBEF9C]'
+                        : 'text-[#8EA0B0] hover:text-white'
+                    }`}
+                  >
+                    Все ({labSubmissions.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="divide-y divide-[#202B24] max-h-[340px] overflow-y-auto">
+                {visibleLabSubmissions.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-[#8EA0B0]">
+                    {submissionFilter === 'pending'
+                      ? 'Непроверенных работ сейчас нет.'
+                      : 'Студенты ещё не отправляли работы через портал.'}
+                  </div>
+                ) : (
+                  visibleLabSubmissions.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-white">{sub.studentName}</span>
+                          <span className="font-mono text-[#8EA0B0]">{sub.group}</span>
+                          <span className="px-2 py-0.5 rounded bg-[#1E2B23] border border-[#45634D] text-[#CBEF9C] font-mono">
+                            {sub.workLabel}
+                          </span>
+                          {sub.submittedInMmis && (
+                            <span className="px-2 py-0.5 rounded bg-[#1B2531] border border-[#38597C] text-[#9ED3FF] font-mono">
+                              ММИС / очно
+                            </span>
+                          )}
+                          {sub.status === 'graded' && sub.assignedGrade && (
+                            <span className="px-2 py-0.5 rounded bg-[#213124] border border-[#5D8247] text-[#9ED164] font-mono font-bold">
+                              Оценка: {formatGradeValue(sub.assignedGrade)}
+                            </span>
+                          )}
+                          {sub.status === 'returned' && (
+                            <span className="px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[#FFB8BE] font-mono">
+                              На доработке
+                            </span>
+                          )}
+                        </div>
+                        {sub.submissionUrl && (
+                          <a
+                            href={sub.submissionUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-block font-mono text-[#7CC4FA] hover:underline break-all"
+                          >
+                            {sub.submissionUrl}
+                          </a>
+                        )}
+                        {sub.note && <div className="text-[#9FB0C0]">Комментарий: {sub.note}</div>}
+                        {sub.teacherComment && sub.status === 'returned' && (
+                          <div className="text-[#FFB8BE]">Замечание: {sub.teacherComment}</div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {([5, 4, 3, 'pass'] as const).map((g) => (
+                          <button
+                            key={String(g)}
+                            type="button"
+                            onClick={() => void handleGradeLabSubmission(sub, g)}
+                            className="px-2.5 py-1.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C] font-mono font-bold hover:bg-[#9ED164] hover:text-[#111912] transition-colors cursor-pointer"
+                          >
+                            {g === 'pass' ? 'Зч' : g}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (returningSubId === sub.id) {
+                              setReturningSubId(null);
+                            } else {
+                              setReturningSubId(sub.id);
+                              setReturnComment(sub.teacherComment || '');
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded border border-[#7D3A42] bg-[#2D181B] text-[#FFB8BE] hover:bg-[#3B2125] cursor-pointer"
+                        >
+                          Доработка
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteLabSubmission(sub.id)}
+                          title="Удалить заявку"
+                          className="p-1.5 rounded border border-[#2C3A32] text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {returningSubId === sub.id && (
+                        <div className="w-full lg:w-auto flex items-center gap-2 pt-2 lg:pt-0">
+                          <input
+                            type="text"
+                            value={returnComment}
+                            onChange={(e) => setReturnComment(e.target.value)}
+                            placeholder="Что исправить..."
+                            className="flex-1 bg-[#0F141A] border border-[#344656] rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-[#E06C75]"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await reviewLabSubmission(sub.id, {
+                                status: 'returned',
+                                assignedGrade: null,
+                                teacherComment: returnComment.trim() || 'Требуется доработка',
+                              });
+                              setReturningSubId(null);
+                              setReturnComment('');
+                            }}
+                            className="px-2.5 py-1 rounded bg-[#E06C75] text-[#1A0D0F] font-semibold cursor-pointer"
+                          >
+                            Вернуть
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
             {/* Full-Width Group Gradebook Card */}
             <div className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden">
               <div className="p-5 border-b border-[#24303C] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1457,6 +1884,15 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     <span>Подтянуть баллы из тестов</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyGradebookTsv()}
+                    disabled={!activeGradebookGroup}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#344656] bg-[#11171D] text-xs font-medium text-[#9ED3FF] hover:border-[#7CC4FA] cursor-pointer disabled:opacity-40"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Копировать для ММИС / Excel</span>
                   </button>
                   <button
                     type="button"
@@ -1573,6 +2009,69 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                     </select>
                   </label>
                 </div>
+
+                {/* Group Grade Distribution Summary + Batch Column Fill */}
+                {activeGradebookGroup && (
+                  <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                      <span className="text-[#8EA0B0]">Итоги группы «{activeGradebookGroup.name}»:</span>
+                      <span className="px-2 py-0.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]">
+                        «5»: <strong>{groupGradeSummary.g5}</strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded border border-[#396187] bg-[#172634] text-[#9ED3FF]">
+                        «4»: <strong>{groupGradeSummary.g4}</strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded border border-[#78572D] bg-[#261E14] text-[#F3D3A7]">
+                        «3»: <strong>{groupGradeSummary.g3}</strong>
+                      </span>
+                      {groupGradeSummary.gPass > 0 && (
+                        <span className="px-2 py-0.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]">
+                          Зачёт: <strong>{groupGradeSummary.gPass}</strong>
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded border border-[#7D3A42] bg-[#2D181B] text-[#FFB8BE]">
+                        Долг: <strong>{groupGradeSummary.gDebt}</strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded border border-[#2A3744] bg-[#0F141A] text-[#8EA0B0]">
+                        Нет данных: <strong>{groupGradeSummary.gNone}</strong>
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-[#8EA0B0] font-mono">Быстро заполнить:</span>
+                      <select
+                        value={batchColKey}
+                        onChange={(e) => setBatchColKey(e.target.value)}
+                        className="bg-[#0F141A] border border-[#344656] rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                      >
+                        {Array.from({ length: Math.max(1, gradebook.labsCount || 6) }, (_, i) => (
+                          <option key={i} value={`lab_${i}`}>
+                            Лаб {i + 1}
+                          </option>
+                        ))}
+                        <option value="midterm">Промеж. тест</option>
+                        <option value="defense">Предзащита</option>
+                      </select>
+                      <select
+                        value={batchGradeVal}
+                        onChange={(e) => setBatchGradeVal(e.target.value)}
+                        className="bg-[#0F141A] border border-[#344656] rounded px-2 py-1 text-xs font-mono text-white focus:outline-none focus:border-[#9ED164]"
+                      >
+                        <option value="5">5</option>
+                        <option value="4">4</option>
+                        <option value="3">3</option>
+                        <option value="pass">Зч</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => void handleBatchFillEmptyColumn()}
+                        className="px-2.5 py-1 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C] font-medium hover:bg-[#9ED164] hover:text-[#111912] transition-colors cursor-pointer"
+                      >
+                        Проставить пустым
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {gradebookMsg && (
                   <div className="p-2.5 rounded border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C]">
@@ -2459,7 +2958,7 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div className="p-3 rounded-lg bg-[#11171D] border border-[#24303C]">
                 <div className="text-[#8EA0B0]">Прогресс</div>
                 <div className="text-base font-bold font-mono text-white mt-0.5 tabular-nums">
@@ -2475,12 +2974,82 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                 </div>
               </div>
               <div className="p-3 rounded-lg bg-[#11171D] border border-[#24303C]">
+                <div className="text-[#8EA0B0]">Оценка за тест</div>
+                <div className="text-base font-bold text-white mt-0.5">
+                  {selectedSession.gradeLabel || '—'}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#11171D] border border-[#24303C]">
                 <div className="text-[#8EA0B0]">Нарушения</div>
                 <div className="text-base font-bold font-mono text-[#E06C75] mt-0.5 tabular-nums">
                   {selectedSession.violationsCount}
                 </div>
               </div>
             </div>
+
+            {selectedSession.status === 'completed' && (
+              <div className="p-4 rounded-lg border border-[#2A3744] bg-[#11171D] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-mono text-[#9ED164]">
+                    Корректировка оценки преподавателем
+                  </div>
+                  {selectedSession.gradeEditedByTeacher && (
+                    <span className="text-[11px] font-mono text-[#E5A454]">
+                      Изменено вручную
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-1.5">
+                    {([5, 4, 3, 2] as const).map((g) => {
+                      const active = getSessionEffectiveGrade5(selectedSession) === g;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => void handleChangeTestSessionGrade(selectedSession, g)}
+                          className={`px-3.5 py-1.5 rounded border text-xs font-mono font-bold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#9ED164] border-[#9ED164] text-[#111912]'
+                              : 'bg-[#161E27] border-[#344656] text-[#D7E0E8] hover:border-[#9ED164]'
+                          }`}
+                        >
+                          {g}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-[#8EA0B0]">Балл (из {selectedSession.totalQuestions}):</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={selectedSession.totalQuestions}
+                      value={modalScoreDraft}
+                      onChange={(e) => setModalScoreDraft(e.target.value)}
+                      className="w-16 bg-[#0F141A] border border-[#344656] rounded px-2 py-1 text-xs font-mono text-white text-center focus:outline-none focus:border-[#9ED164]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parsed = Math.max(
+                          0,
+                          Math.min(
+                            selectedSession.totalQuestions,
+                            Math.round(Number(modalScoreDraft) || 0)
+                          )
+                        );
+                        const eff = getSessionEffectiveGrade5(selectedSession) ?? 3;
+                        void handleChangeTestSessionGrade(selectedSession, eff, parsed);
+                      }}
+                      className="px-2.5 py-1 rounded border border-[#344656] bg-[#161E27] text-xs text-[#CBEF9C] hover:border-[#9ED164] cursor-pointer"
+                    >
+                      Применить балл
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {selectedSession.violations.length > 0 && (
               <div className="space-y-2">

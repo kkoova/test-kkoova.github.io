@@ -71,6 +71,8 @@ export interface StudentSession {
   score: number | null;
   percentage: number | null;
   gradeLabel: string | null;
+  manualGrade5?: 2 | 3 | 4 | 5 | null;
+  gradeEditedByTeacher?: boolean;
   startedAtMs: number;
   updatedAtMs: number;
   completedAtMs: number | null;
@@ -510,6 +512,79 @@ export async function removeSession(sessionId: string): Promise<void> {
   } catch (err) {
     console.warn('Firestore delete session failed:', err);
   }
+}
+
+export function grade5ToLabel(grade: 2 | 3 | 4 | 5): string {
+  if (grade === 5) return 'Отлично (5)';
+  if (grade === 4) return 'Хорошо (4)';
+  if (grade === 3) return 'Удовлетворительно (3)';
+  return 'Неудовлетворительно (2)';
+}
+
+export function getSessionEffectiveGrade5(session: StudentSession): 2 | 3 | 4 | 5 | null {
+  if (session.status !== 'completed') return null;
+  if (
+    session.manualGrade5 === 5 ||
+    session.manualGrade5 === 4 ||
+    session.manualGrade5 === 3 ||
+    session.manualGrade5 === 2
+  ) {
+    return session.manualGrade5;
+  }
+  const label = session.gradeLabel || '';
+  if (label.includes('(5)')) return 5;
+  if (label.includes('(4)')) return 4;
+  if (label.includes('(3)')) return 3;
+  if (label.includes('(2)') || label === 'Не зачтено') return 2;
+  if (session.percentage !== null && session.percentage !== undefined) {
+    return percentageToGrade5(session.percentage);
+  }
+  return null;
+}
+
+export async function updateSessionGrade(
+  session: StudentSession,
+  params: {
+    grade5: 2 | 3 | 4 | 5;
+    score?: number | null;
+    percentage?: number | null;
+  }
+): Promise<StudentSession> {
+  const now = Date.now();
+  const nextScore = params.score !== undefined ? params.score : session.score;
+  const nextPct = params.percentage !== undefined ? params.percentage : session.percentage;
+  const nextLabel = grade5ToLabel(params.grade5);
+
+  const updated: StudentSession = {
+    ...session,
+    score: nextScore,
+    percentage: nextPct,
+    gradeLabel: nextLabel,
+    manualGrade5: params.grade5,
+    gradeEditedByTeacher: true,
+    updatedAtMs: now,
+  };
+
+  writeLocalSession(updated);
+
+  try {
+    await setDoc(
+      doc(db, 'godot_test_sessions', session.id),
+      {
+        score: nextScore,
+        percentage: nextPct,
+        gradeLabel: nextLabel,
+        manualGrade5: params.grade5,
+        gradeEditedByTeacher: true,
+        updatedAtMs: now,
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('Firestore session grade update failed:', err);
+  }
+
+  return updated;
 }
 
 export async function saveRoster(groups: GroupRoster[]): Promise<void> {

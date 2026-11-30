@@ -38,6 +38,7 @@ import {
   BonusSubmission,
   FeedbackEntry,
   GlobalTimerState,
+  LabSubmission,
   LessonData,
   Mission,
   readLocalBonusConfig,
@@ -46,6 +47,7 @@ import {
   subscribeBonusSubmissions,
   subscribeCustomDocs,
   subscribeGlobalTimer,
+  subscribeLabSubmissions,
   subscribeMissions,
   subscribeWheelSpins,
   WheelSpinRecord,
@@ -126,6 +128,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authInitialized, setAuthInitialized] = useState<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [teacherAuthError, setTeacherAuthError] = useState<string | null>(null);
   const [studentAccounts, setStudentAccounts] = useState<Record<string, StudentAccount>>({});
   const [studentSession, setStudentSession] = useState<StudentSessionUser | null>(() =>
     readLocalStudentSession()
@@ -144,8 +147,7 @@ export default function App() {
 
   const rawSignedIn =
     Boolean(studentSession) ||
-    Boolean(isRealAdmin) ||
-    Boolean(firebaseUser);
+    Boolean(isRealAdmin);
   const isSignedIn = studentViewMode && simulateGuest ? false : rawSignedIn;
 
   const userLabel = studentViewMode
@@ -181,6 +183,7 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('connecting');
   const [allFeedback, setAllFeedback] = useState<FeedbackEntry[]>([]);
   const [bonusSubmissions, setBonusSubmissions] = useState<BonusSubmission[]>([]);
+  const [labSubmissions, setLabSubmissions] = useState<LabSubmission[]>([]);
   const [bonusConfig, setBonusConfig] = useState<BonusConfig>(() => readLocalBonusConfig());
   const [wheelSpins, setWheelSpins] = useState<WheelSpinRecord[]>([]);
 
@@ -232,9 +235,15 @@ export default function App() {
     currentIdxRef.current = currentIdx;
   }, [currentIdx]);
 
-  // 1. Firebase Auth listener
+  // 1. Firebase Auth listener — kick out any non-admin GitHub accounts so students use Group+FIO+Password
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
+      if (user && user.uid !== ADMIN_UID) {
+        signOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setAuthInitialized(true);
+        return;
+      }
       setFirebaseUser(user);
       setAuthInitialized(true);
     });
@@ -276,11 +285,12 @@ export default function App() {
     };
   }, []);
 
-  // 5. Subscribe to Admin Telemetry, Course Feedback, Bonus Submissions & Wheel Spins
+  // 5. Subscribe to Admin Telemetry, Course Feedback, Bonus/Lab Submissions & Wheel Spins
   useEffect(() => {
     let unsubTel = () => {};
     let unsubFeed = () => {};
     let unsubBonus = () => {};
+    let unsubLabSubs = () => {};
     let unsubWheel = () => {};
 
     if (isAdmin || view === 'admin' || view === 'monitor' || profileOpen) {
@@ -296,6 +306,9 @@ export default function App() {
     if (isAdmin || view === 'bonus' || view === 'admin') {
       unsubBonus = subscribeBonusSubmissions(setBonusSubmissions);
     }
+    if (isAdmin || isSignedIn || view === 'course' || view === 'project' || view === 'admin') {
+      unsubLabSubs = subscribeLabSubmissions(setLabSubmissions);
+    }
     if (isAdmin || view === 'casino' || view === 'admin') {
       unsubWheel = subscribeWheelSpins(setWheelSpins);
     }
@@ -304,14 +317,23 @@ export default function App() {
       unsubTel();
       unsubFeed();
       unsubBonus();
+      unsubLabSubs();
       unsubWheel();
     };
-  }, [isAdmin, view, profileOpen]);
+  }, [isAdmin, isSignedIn, view, profileOpen]);
 
   const handleGitHubSignIn = async () => {
+    setTeacherAuthError(null);
     setAuthLoading(true);
     try {
-      await signInWithPopup(auth, githubProvider);
+      const cred = await signInWithPopup(auth, githubProvider);
+      if (cred.user.uid !== ADMIN_UID) {
+        await signOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setTeacherAuthError(
+          'Вход через GitHub открыт только для преподавателя. Студентам необходимо войти по группе, ФИО и паролю.'
+        );
+      }
     } catch (err) {
       console.warn('GitHub sign-in cancelled or failed:', err);
     } finally {
@@ -772,6 +794,7 @@ export default function App() {
           gradebook={gradebook}
           allFeedback={allFeedback}
           bonusSubmissions={bonusSubmissions}
+          labSubmissions={labSubmissions}
           wheelSpins={wheelSpins}
           studentAccounts={studentAccounts}
           missions={missions}
@@ -1068,6 +1091,7 @@ export default function App() {
             guide={projectGuide}
             gradebook={gradebook}
             roster={roster}
+            labSubmissions={labSubmissions}
             isAdmin={isAdmin}
             defaultStudentHint={studentViewMode ? null : firebaseUser?.displayName || null}
             lockedStudent={lockedStudent}
@@ -1091,7 +1115,11 @@ export default function App() {
                     roster={roster}
                     accounts={studentAccounts}
                     authLoading={authLoading}
-                    onStudentLoginSuccess={(sess) => setStudentSession(sess)}
+                    teacherError={teacherAuthError}
+                    onStudentLoginSuccess={(sess) => {
+                      setTeacherAuthError(null);
+                      setStudentSession(sess);
+                    }}
                     onTeacherSignIn={handleGitHubSignIn}
                   />
                 )}
@@ -1138,6 +1166,7 @@ export default function App() {
               projectGuide={projectGuide}
               gradebook={gradebook}
               roster={roster}
+              labSubmissions={labSubmissions}
               lockedStudent={lockedStudent}
               onOpenLesson={(docUrl) => {
                 setActiveDoc(docUrl);
