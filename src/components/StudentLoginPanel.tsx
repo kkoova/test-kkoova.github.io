@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { KeyRound, LogIn, ShieldCheck } from 'lucide-react';
+import { HelpCircle, KeyRound, LogIn, ShieldCheck } from 'lucide-react';
 import { GroupRoster } from '../data/defaultRoster';
 import {
   loginOrRegisterStudent,
   makeStudentAccountId,
+  PasswordResetRequest,
+  requestStudentPasswordReset,
   StudentAccount,
   StudentSessionUser,
 } from '../services/studentAuthService';
@@ -11,6 +13,7 @@ import {
 interface StudentLoginPanelProps {
   roster: GroupRoster[];
   accounts: Record<string, StudentAccount>;
+  resetRequests?: PasswordResetRequest[];
   authLoading: boolean;
   teacherError?: string | null;
   onStudentLoginSuccess: (session: StudentSessionUser) => void;
@@ -20,6 +23,7 @@ interface StudentLoginPanelProps {
 export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
   roster,
   accounts,
+  resetRequests = [],
   authLoading,
   teacherError = null,
   onStudentLoginSuccess,
@@ -31,18 +35,47 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [requestingReset, setRequestingReset] = useState<boolean>(false);
+  const [localResetSentId, setLocalResetSentId] = useState<string | null>(null);
 
   const studentsInGroup = useMemo(() => {
     return roster.find((g) => g.name === selectedGroup)?.students || [];
   }, [roster, selectedGroup]);
 
-  const selectedAccount = useMemo(() => {
+  const selectedAccountId = useMemo(() => {
     if (!selectedGroup || !selectedStudent) return null;
-    const id = makeStudentAccountId(selectedGroup, selectedStudent);
-    return accounts[id] || null;
-  }, [accounts, selectedGroup, selectedStudent]);
+    return makeStudentAccountId(selectedGroup, selectedStudent);
+  }, [selectedGroup, selectedStudent]);
+
+  const selectedAccount = useMemo(() => {
+    if (!selectedAccountId) return null;
+    return accounts[selectedAccountId] || null;
+  }, [accounts, selectedAccountId]);
 
   const isExistingAccount = Boolean(selectedAccount);
+
+  const hasPendingReset = useMemo(() => {
+    if (!selectedAccountId || !isExistingAccount) return false;
+    return (
+      localResetSentId === selectedAccountId ||
+      resetRequests.some((r) => r.accountId === selectedAccountId || r.id === selectedAccountId)
+    );
+  }, [selectedAccountId, isExistingAccount, localResetSentId, resetRequests]);
+
+  const handleRequestReset = async () => {
+    if (!selectedGroup || !selectedStudent || !selectedAccountId || requestingReset) return;
+    setRequestingReset(true);
+    setError(null);
+    try {
+      await requestStudentPasswordReset({
+        group: selectedGroup,
+        studentName: selectedStudent,
+      });
+      setLocalResetSentId(selectedAccountId);
+    } finally {
+      setRequestingReset(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -86,7 +119,7 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
       </div>
 
       <div className="space-y-1.5">
-        <div className="text-xs font-mono text-[#9ED164]">Авторизация студента</div>
+        <div className="text-xs font-mono text-[#9ED164]">Авторизация</div>
         <h1 className="text-2xl font-bold text-white">Mobile Godot</h1>
         <p className="text-xs text-[#9FB0C0] leading-relaxed">
           Выберите вашу группу, ФИО и введите пароль. При первом входе придуманный пароль закрепится за вашим именем.
@@ -202,6 +235,30 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
                 : 'Создать пароль и войти'}
           </span>
         </button>
+
+        {selectedGroup && selectedStudent && isExistingAccount && (
+          <div className="pt-2 border-t border-[#24303C]">
+            {hasPendingReset ? (
+              <div className="p-3 rounded-lg border border-[#E5A454]/45 bg-[#211B13] text-xs text-[#F3D3A7] leading-relaxed">
+                Запрос на сброс пароля отправлен преподавателю. Как только он подтвердит сброс, обновите выбор или введите новый пароль здесь.
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={requestingReset}
+                onClick={() => void handleRequestReset()}
+                className="w-full py-2 px-3 rounded-lg border border-[#344656] bg-[#11171D] text-xs text-[#9FB0C0] hover:text-white hover:border-[#E5A454] transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-[#E5A454]" />
+                <span>
+                  {requestingReset
+                    ? 'Отправка запроса...'
+                    : 'Забыли пароль? Запросить сброс у преподавателя'}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
       </form>
     </div>
   );

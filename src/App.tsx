@@ -53,10 +53,12 @@ import {
   WheelSpinRecord,
 } from './services/courseService';
 import {
+  PasswordResetRequest,
   readLocalStudentSession,
   saveLocalStudentSession,
   StudentAccount,
   StudentSessionUser,
+  subscribePasswordResetRequests,
   subscribeStudentAccounts,
 } from './services/studentAuthService';
 import {
@@ -68,7 +70,7 @@ import {
 import { PortalHeader } from './components/PortalHeader';
 import { CoursePortalView } from './components/CoursePortalView';
 import { LessonView } from './components/LessonView';
-import { StartScreen, TestCatalogGrid } from './components/StartScreen';
+import { StartScreen } from './components/StartScreen';
 import { isQuestionAnswered, QuestionRenderer } from './components/QuestionRenderer';
 import { FinalResultsView } from './components/FinalResultsView';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -76,7 +78,7 @@ import { SecondScreenMonitor } from './components/SecondScreenMonitor';
 import { GlobalTimerOverlay } from './components/GlobalTimerOverlay';
 import { ProfileModal } from './components/ProfileModal';
 import { FeedbackModal } from './components/FeedbackModal';
-import { ProjectGuideBanner, ProjectGuideView } from './components/ProjectGuideView';
+import { ProjectGuideView } from './components/ProjectGuideView';
 import { BonusTaskView } from './components/BonusTaskView';
 import { AdhdZoneView } from './components/AdhdZoneView';
 import { GradeCasinoView } from './components/GradeCasinoView';
@@ -130,6 +132,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [teacherAuthError, setTeacherAuthError] = useState<string | null>(null);
   const [studentAccounts, setStudentAccounts] = useState<Record<string, StudentAccount>>({});
+  const [passwordResetRequests, setPasswordResetRequests] = useState<PasswordResetRequest[]>([]);
   const [studentSession, setStudentSession] = useState<StudentSessionUser | null>(() =>
     readLocalStudentSession()
   );
@@ -267,10 +270,11 @@ export default function App() {
     return subscribeGlobalTimer(setGlobalTimer);
   }, []);
 
-  // 4. Subscribe to Student Roster, Student Accounts, Test Configurations, Questions, Project Guide & Gradebook
+  // 4. Subscribe to Student Roster, Student Accounts, Reset Requests, Test Configurations, Questions, Project Guide & Gradebook
   useEffect(() => {
     const unsubRoster = subscribeRoster(setRoster);
     const unsubStudentAccounts = subscribeStudentAccounts(setStudentAccounts);
+    const unsubResetRequests = subscribePasswordResetRequests(setPasswordResetRequests);
     const unsubTests = subscribeTestConfigs(setTests);
     const unsubQuestions = subscribeQuestions(setQuestions);
     const unsubProjectGuide = subscribeProjectGuide(setProjectGuide);
@@ -278,6 +282,7 @@ export default function App() {
     return () => {
       unsubRoster();
       unsubStudentAccounts();
+      unsubResetRequests();
       unsubTests();
       unsubQuestions();
       unsubProjectGuide();
@@ -306,7 +311,7 @@ export default function App() {
     if (isAdmin || view === 'bonus' || view === 'admin') {
       unsubBonus = subscribeBonusSubmissions(setBonusSubmissions);
     }
-    if (isAdmin || isSignedIn || view === 'course' || view === 'project' || view === 'admin') {
+    if (isAdmin || isSignedIn || view === 'course' || view === 'lesson' || view === 'project' || view === 'admin') {
       unsubLabSubs = subscribeLabSubmissions(setLabSubmissions);
     }
     if (isAdmin || view === 'casino' || view === 'admin') {
@@ -797,6 +802,7 @@ export default function App() {
           labSubmissions={labSubmissions}
           wheelSpins={wheelSpins}
           studentAccounts={studentAccounts}
+          passwordResetRequests={passwordResetRequests}
           missions={missions}
           customDocs={customDocs}
           globalTimer={globalTimer}
@@ -1060,8 +1066,30 @@ export default function App() {
       />
 
       {/* Main Workspace */}
-      <main className="flex-1">
-        {view === 'bonus' ? (
+      <main className="flex-1 flex flex-col">
+        {!isSignedIn ? (
+          <div className="flex-1 flex items-center justify-center px-4 sm:px-6 py-10">
+            {!authInitialized ? (
+              <div className="text-xs font-mono text-[#8EA0B0]">Загрузка...</div>
+            ) : (
+              <div className="w-full max-w-md">
+                <StudentLoginPanel
+                  roster={roster}
+                  accounts={studentAccounts}
+                  resetRequests={passwordResetRequests}
+                  authLoading={authLoading}
+                  teacherError={teacherAuthError}
+                  onStudentLoginSuccess={(sess) => {
+                    setTeacherAuthError(null);
+                    setStudentSession(sess);
+                    if (studentViewMode) setSimulateGuest(false);
+                  }}
+                  onTeacherSignIn={handleGitHubSignIn}
+                />
+              </div>
+            )}
+          </div>
+        ) : view === 'bonus' ? (
           <BonusTaskView
             roster={roster}
             defaultStudentHint={studentViewMode ? null : firebaseUser?.displayName || null}
@@ -1097,63 +1125,6 @@ export default function App() {
             lockedStudent={lockedStudent}
             onBack={() => setView('course')}
           />
-        ) : view === 'course' && !isSignedIn && authInitialized ? (
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-12 space-y-8">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              {/* Left 5 cols: Student Group + FIO + Password Login (and secondary Teacher Login) */}
-              <div className="lg:col-span-5 space-y-3">
-                {studentViewMode ? (
-                  <div className="rounded-xl border border-[#2A3744] bg-[#161E27] p-7 space-y-4">
-                    <div className="text-xs font-mono text-[#9ED164]">Предпросмотр гостя</div>
-                    <h1 className="text-xl font-bold text-white">Экран входа студента</h1>
-                    <p className="text-xs text-[#9FB0C0] leading-relaxed">
-                      Студент выбирает группу и своё ФИО из списка и задаёт пароль при первом входе. Вы сейчас смотрите портал в режиме гостя.
-                    </p>
-                  </div>
-                ) : (
-                  <StudentLoginPanel
-                    roster={roster}
-                    accounts={studentAccounts}
-                    authLoading={authLoading}
-                    teacherError={teacherAuthError}
-                    onStudentLoginSuccess={(sess) => {
-                      setTeacherAuthError(null);
-                      setStudentSession(sess);
-                    }}
-                    onTeacherSignIn={handleGitHubSignIn}
-                  />
-                )}
-              </div>
-
-              {/* Right 7 cols: Tests Catalog & Scheduled Dates */}
-              <div className="lg:col-span-7 space-y-4">
-                <div className="space-y-1">
-                  <div className="text-xs font-mono text-[#E5A454]">Контроль знаний и расписание</div>
-                  <h2 className="text-xl font-bold text-white">Тестирования по курсу</h2>
-                  <p className="text-xs text-[#9FB0C0] leading-relaxed">
-                    Здесь отображаются назначенные тесты и даты проведения для групп. Для прохождения войдите в свой аккаунт студента слева.
-                  </p>
-                </div>
-
-                <TestCatalogGrid
-                  tests={tests}
-                  totalAvailableQuestions={questions.length}
-                  onSelectTest={(t) => {
-                    setPreselectedTestId(t.id);
-                    setView('test_start');
-                  }}
-                />
-              </div>
-            </div>
-
-            <ProjectGuideBanner
-              guide={projectGuide}
-              gradebook={gradebook}
-              roster={roster}
-              lockedStudent={lockedStudent}
-              onOpenGuide={() => setView('project')}
-            />
-          </div>
         ) : view === 'course' ? (
           missionsError ? (
             <div className="max-w-xl mx-auto my-12 p-6 rounded-xl border border-[#E06C75]/50 bg-[#1B1417] text-center text-sm text-[#FFB8BE]">
@@ -1180,6 +1151,11 @@ export default function App() {
         ) : view === 'lesson' ? (
           <LessonView
             docName={activeDoc}
+            missions={missions}
+            roster={roster}
+            gradebook={gradebook}
+            labSubmissions={labSubmissions}
+            lockedStudent={lockedStudent}
             isAdmin={isAdmin}
             onBack={() => setView('course')}
           />

@@ -7,18 +7,19 @@ import {
   LayoutGrid,
   Network,
   Play,
-  Send,
   X,
 } from 'lucide-react';
 import {
+  doesSubmissionIncludeStudent,
+  getSubmissionAuthors,
   LabSubmission,
   Mission,
-  submitLabWork,
 } from '../services/courseService';
 import { GroupRoster } from '../data/defaultRoster';
 import {
   formatGradeValue,
   GradebookConfig,
+  GradeValue,
   makeGradebookKey,
   normalizeStudentRecord,
   ProjectGuideConfig,
@@ -73,15 +74,7 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
     readStepsProgress()
   );
 
-  // Quick submission form inside Mission Modal
   const labsCount = Math.max(1, gradebook.labsCount || 6);
-  const [submitWorkKey, setSubmitWorkKey] = useState<string>('lab_1');
-  const [submitUrl, setSubmitUrl] = useState<string>('');
-  const [submitNote, setSubmitNote] = useState<string>('');
-  const [submitInMmis, setSubmitInMmis] = useState<boolean>(false);
-  const [submittingWork, setSubmittingWork] = useState<boolean>(false);
-  const [submitStatusMsg, setSubmitStatusMsg] = useState<string | null>(null);
-  const [submitErrMsg, setSubmitErrMsg] = useState<string | null>(null);
 
   const totalStepsAll = useMemo(
     () => missions.reduce((sum, m) => sum + m.steps.length, 0),
@@ -134,24 +127,11 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
     });
   };
 
-  const workOptions = useMemo(() => {
-    const list = Array.from({ length: labsCount }, (_, i) => ({
-      key: `lab_${i + 1}`,
-      label: `Лабораторная №${i + 1}`,
-    }));
-    list.push({ key: 'project_defense', label: 'Предзащита проекта' });
-    return list;
-  }, [labsCount]);
-
-  const studentSubmissionsMap = useMemo(() => {
-    const map = new Map<string, LabSubmission>();
-    if (!lockedStudent) return map;
-    for (const s of labSubmissions) {
-      if (s.group === lockedStudent.group && s.studentName === lockedStudent.studentName) {
-        map.set(s.workKey, s);
-      }
-    }
-    return map;
+  const studentSubmissionsList = useMemo(() => {
+    if (!lockedStudent) return [];
+    return labSubmissions.filter((s) =>
+      doesSubmissionIncludeStudent(s, lockedStudent.group, lockedStudent.studentName)
+    );
   }, [labSubmissions, lockedStudent]);
 
   const studentGradeRecord = useMemo(() => {
@@ -160,65 +140,49 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
     return normalizeStudentRecord(raw, labsCount);
   }, [gradebook.records, labsCount, lockedStudent]);
 
-  const openMissionModal = (m: Mission, missionIdx?: number) => {
-    const resolvedIdx =
-      typeof missionIdx === 'number'
-        ? missionIdx
-        : missions.findIndex((item) => item.id === m.id);
-    const defaultKey =
-      resolvedIdx >= 0 && resolvedIdx < labsCount ? `lab_${resolvedIdx + 1}` : 'project_defense';
-    const existing = studentSubmissionsMap.get(defaultKey);
-    setSubmitWorkKey(defaultKey);
-    setSubmitUrl(existing?.submissionUrl || '');
-    setSubmitNote(existing?.note || '');
-    setSubmitInMmis(Boolean(existing?.submittedInMmis));
-    setSubmitStatusMsg(null);
-    setSubmitErrMsg(null);
+  const getMissionWorkState = (mission: Mission, index: number) => {
+    const expectedWorkKey =
+      index >= 0 && index < labsCount
+        ? `lab_${index + 1}`
+        : mission.id === 'm10_custom'
+          ? 'project_defense'
+          : `mission_${mission.id}`;
+
+    const submission =
+      studentSubmissionsList.find(
+        (s) => s.missionId === mission.id || s.workKey === expectedWorkKey
+      ) || null;
+
+    let grade: GradeValue = null;
+    if (studentGradeRecord) {
+      if (index >= 0 && index < labsCount) {
+        grade = studentGradeRecord.labs[index] ?? null;
+      } else if (mission.id === 'm10_custom') {
+        grade = studentGradeRecord.projectDefense ?? null;
+      }
+    }
+
+    const checkedSteps = stepsProgress[mission.id]?.length || 0;
+    const totalSteps = mission.steps.length;
+    const allStepsDone = totalSteps > 0 && checkedSteps >= totalSteps;
+    const isSubmitted = Boolean(submission && submission.status !== 'returned');
+    const isCompleted =
+      (grade !== null && grade !== undefined) || isSubmitted || allStepsDone;
+
+    return {
+      expectedWorkKey,
+      submission,
+      grade,
+      checkedSteps,
+      totalSteps,
+      allStepsDone,
+      isSubmitted,
+      isCompleted,
+    };
+  };
+
+  const openMissionModal = (m: Mission) => {
     setActiveMission(m);
-  };
-
-  const handleWorkKeySelect = (nextKey: string) => {
-    setSubmitWorkKey(nextKey);
-    const existing = studentSubmissionsMap.get(nextKey);
-    setSubmitUrl(existing?.submissionUrl || '');
-    setSubmitNote(existing?.note || '');
-    setSubmitInMmis(Boolean(existing?.submittedInMmis));
-    setSubmitStatusMsg(null);
-    setSubmitErrMsg(null);
-  };
-
-  const handleQuickSubmitWork = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!lockedStudent) return;
-    setSubmitErrMsg(null);
-    setSubmitStatusMsg(null);
-
-    const urlTrimmed = submitUrl.trim();
-    if (!urlTrimmed && !submitInMmis) {
-      setSubmitErrMsg('Укажите ссылку на работу (GitHub / диск) или отметьте сдачу в ММИС / на паре.');
-      return;
-    }
-    if (urlTrimmed && !/^https?:\/\/.+/i.test(urlTrimmed)) {
-      setSubmitErrMsg('Ссылка должна начинаться с http:// или https://.');
-      return;
-    }
-
-    const opt = workOptions.find((o) => o.key === submitWorkKey) || workOptions[0];
-    setSubmittingWork(true);
-    try {
-      await submitLabWork({
-        group: lockedStudent.group,
-        studentName: lockedStudent.studentName,
-        workKey: opt.key,
-        workLabel: opt.label,
-        submissionUrl: urlTrimmed,
-        submittedInMmis: submitInMmis,
-        note: submitNote,
-      });
-      setSubmitStatusMsg(`${opt.label} отправлена преподавателю на проверку!`);
-    } finally {
-      setSubmittingWork(false);
-    }
   };
 
   return (
@@ -308,15 +272,17 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
       {viewMode === 'grid' && (
         <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
           {missions.map((mission, idx) => {
-            const checkedSteps = stepsProgress[mission.id]?.length || 0;
-            const totalSteps = mission.steps.length;
-            const allStepsDone = totalSteps > 0 && checkedSteps >= totalSteps;
+            const st = getMissionWorkState(mission, idx);
 
             return (
               <div
                 key={mission.id}
-                onClick={() => openMissionModal(mission, idx)}
-                className="group rounded-xl border border-[#2A3744] bg-[#161E27] overflow-hidden flex flex-col hover:border-[#62854B] transition-colors cursor-pointer"
+                onClick={() => openMissionModal(mission)}
+                className={`group rounded-xl border bg-[#161E27] overflow-hidden flex flex-col transition-colors cursor-pointer ${
+                  st.isCompleted
+                    ? 'border-[#4E7A45] hover:border-[#9ED164]'
+                    : 'border-[#2A3744] hover:border-[#62854B]'
+                }`}
               >
                 <div className="relative h-44 bg-[#0B0F14] border-b border-[#24303C] overflow-hidden">
                   {mission.preview_img ? (
@@ -335,12 +301,26 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                     <span className="font-mono text-xs text-[#CBEF9C] tabular-nums">
                       Модуль {String(idx + 1).padStart(2, '0')}
                     </span>
-                    {allStepsDone && (
+                    {st.grade !== null && st.grade !== undefined ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1D2D21] border border-[#4E7A45] text-xs font-mono font-bold text-[#CBEF9C]">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#9ED164]" />
+                        <span>Выполнено · {formatGradeValue(st.grade)}</span>
+                      </span>
+                    ) : st.submission?.status === 'pending' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1F2418] border border-[#5D8247] text-xs font-medium text-[#CBEF9C]">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#9ED164]" />
+                        <span>Сдано (на проверке)</span>
+                      </span>
+                    ) : st.submission?.status === 'returned' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-xs font-medium text-[#FFB8BE]">
+                        <span>На доработке</span>
+                      </span>
+                    ) : st.allStepsDone ? (
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-[#9ED164]">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Этапы пройдены</span>
+                        <span>Выполнено</span>
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 </div>
 
@@ -356,7 +336,9 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
 
                   <div className="pt-3 border-t border-[#222D38] flex items-center justify-between text-xs">
                     <span className="font-mono text-[#8EA0B0] tabular-nums">
-                      Этапы: {checkedSteps}/{totalSteps}
+                      {st.isCompleted
+                        ? 'Статус: Выполнено'
+                        : `Этапы: ${st.checkedSteps}/${st.totalSteps}`}
                     </span>
                     <span className="inline-flex items-center gap-1.5 font-medium text-[#9ED164]">
                       <Play className="w-3.5 h-3.5" />
@@ -416,31 +398,37 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
             </svg>
 
             {graphNodes.map(({ mission, index, x, y }) => {
-              const checkedSteps = stepsProgress[mission.id]?.length || 0;
-              const allStepsDone = mission.steps.length > 0 && checkedSteps >= mission.steps.length;
+              const st = getMissionWorkState(mission, index);
               const isHovered = hoveredMission?.mission.id === mission.id;
 
               return (
                 <button
                   key={mission.id}
                   type="button"
-                  onClick={() => openMissionModal(mission, index)}
+                  onClick={() => openMissionModal(mission)}
                   onMouseEnter={() => setHoveredMission({ mission, index })}
                   onMouseLeave={() => setHoveredMission(null)}
                   style={{ left: `${x}%`, top: `${y}%` }}
                   className={`absolute -translate-x-1/2 -translate-y-1/2 w-32 p-3 rounded-xl border text-center transition-colors cursor-pointer ${
                     isHovered
                       ? 'bg-[#213124] border-[#9ED164] z-20'
-                      : allStepsDone
+                      : st.isCompleted
                         ? 'bg-[#16231A] border-[#4A7039] z-10'
                         : 'bg-[#161E27] border-[#2A3744] hover:border-[#62854B] z-10'
                   }`}
                 >
                   <div className="flex items-center justify-center gap-1.5 font-mono text-base font-bold text-[#F1F6FA] tabular-nums">
                     <span>{String(index + 1).padStart(2, '0')}</span>
-                    {allStepsDone && <CheckCircle2 className="w-3.5 h-3.5 text-[#9ED164]" />}
+                    {st.isCompleted && <CheckCircle2 className="w-3.5 h-3.5 text-[#9ED164]" />}
                   </div>
                   <div className="mt-1 text-[11px] text-[#9FB0C0] truncate">{mission.title}</div>
+                  {st.grade !== null && st.grade !== undefined ? (
+                    <div className="mt-0.5 text-[10px] font-mono text-[#9ED164]">
+                      Оценка: {formatGradeValue(st.grade)}
+                    </div>
+                  ) : st.isSubmitted ? (
+                    <div className="mt-0.5 text-[10px] font-mono text-[#CBEF9C]">Сдано</div>
+                  ) : null}
                 </button>
               );
             })}
@@ -579,8 +567,42 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                 </div>
               </div>
 
-              {/* Footer Actions + Quick Work Submission */}
-              <div className="pt-4 border-t border-[#24303C] space-y-4">
+              {/* Footer Actions: Read-only Status + Open Lesson (Submission is at the end of Методичка) */}
+              <div className="pt-4 border-t border-[#24303C] space-y-3">
+                {(() => {
+                  const idx = missions.findIndex((m) => m.id === activeMission.id);
+                  const st = getMissionWorkState(activeMission, idx);
+                  if (!lockedStudent) return null;
+                  return (
+                    <div className="p-3 rounded-lg border border-[#2A3744] bg-[#11171D] text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[#8EA0B0]">Статус работы</span>
+                        {st.grade !== null && st.grade !== undefined ? (
+                          <span className="font-mono font-bold text-[#9ED164]">
+                            Оценка: {formatGradeValue(st.grade)}
+                          </span>
+                        ) : st.submission?.status === 'pending' ? (
+                          <span className="font-mono text-[#E5A454]">На проверке</span>
+                        ) : st.submission?.status === 'returned' ? (
+                          <span className="font-mono text-[#FFB8BE]">На доработке</span>
+                        ) : (
+                          <span className="font-mono text-[#7C8D9C]">Не сдана</span>
+                        )}
+                      </div>
+                      {st.submission && (
+                        <div className="text-[11px] text-[#9FB0C0]">
+                          Авторы: {getSubmissionAuthors(st.submission).join(' + ')}
+                        </div>
+                      )}
+                      {st.submission?.status === 'returned' && st.submission.teacherComment && (
+                        <div className="text-[11px] text-[#FFB8BE]">
+                          Замечание: {st.submission.teacherComment}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {activeMission.tutorial_url && (
                   <button
                     type="button"
@@ -589,126 +611,11 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                       setActiveMission(null);
                       onOpenLesson(docUrl);
                     }}
-                    className="w-full py-2.5 px-4 rounded-lg border border-[#4A683B] bg-[#19241C] text-[#CBEF9C] text-xs font-semibold hover:bg-[#223226] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full py-3 px-4 rounded-lg bg-[#9ED164] text-[#111912] text-xs font-bold hover:bg-[#B4E07F] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <BookOpen className="w-4 h-4" />
-                    <span>Открыть методичку</span>
+                    <span>Открыть методичку и сдать работу</span>
                   </button>
-                )}
-
-                {lockedStudent && (
-                  <form
-                    onSubmit={handleQuickSubmitWork}
-                    className="p-3.5 rounded-lg border border-[#2A3744] bg-[#11171D] space-y-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-mono text-[#9ED164]">
-                        Сдать работу преподавателю
-                      </span>
-                      {(() => {
-                        const sub = studentSubmissionsMap.get(submitWorkKey);
-                        const labIdx = submitWorkKey.startsWith('lab_')
-                          ? Number(submitWorkKey.replace('lab_', '')) - 1
-                          : -1;
-                        const gbGrade =
-                          labIdx >= 0 && studentGradeRecord
-                            ? studentGradeRecord.labs[labIdx]
-                            : submitWorkKey === 'project_defense' && studentGradeRecord
-                              ? studentGradeRecord.projectDefense
-                              : null;
-
-                        if (gbGrade !== null && gbGrade !== undefined) {
-                          return (
-                            <span className="text-[11px] font-mono text-[#9ED164]">
-                              Оценка: {formatGradeValue(gbGrade)}
-                            </span>
-                          );
-                        }
-                        if (sub?.status === 'pending') {
-                          return (
-                            <span className="text-[11px] font-mono text-[#E5A454]">
-                              На проверке
-                            </span>
-                          );
-                        }
-                        if (sub?.status === 'returned') {
-                          return (
-                            <span className="text-[11px] font-mono text-[#FFB8BE]">
-                              На доработке
-                            </span>
-                          );
-                        }
-                        return null;
-                      })()}
-                    </div>
-
-                    {studentSubmissionsMap.get(submitWorkKey)?.status === 'returned' &&
-                      studentSubmissionsMap.get(submitWorkKey)?.teacherComment && (
-                        <div className="p-2 rounded border border-[#7D3A42] bg-[#2D181B] text-[11px] text-[#FFB8BE]">
-                          Замечание: {studentSubmissionsMap.get(submitWorkKey)?.teacherComment}
-                        </div>
-                      )}
-
-                    <select
-                      value={submitWorkKey}
-                      onChange={(e) => handleWorkKeySelect(e.target.value)}
-                      className="w-full bg-[#0F141A] border border-[#344656] rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#9ED164]"
-                    >
-                      {workOptions.map((opt) => (
-                        <option key={opt.key} value={opt.key}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <input
-                      type="url"
-                      value={submitUrl}
-                      onChange={(e) => setSubmitUrl(e.target.value)}
-                      placeholder="Ссылка на GitHub / архив / видео (https://...)"
-                      className="w-full bg-[#0F141A] border border-[#344656] rounded px-2.5 py-1.5 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
-                    />
-
-                    <label className="flex items-center gap-2 text-[11px] text-[#B7C5D3] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={submitInMmis}
-                        onChange={(e) => setSubmitInMmis(e.target.checked)}
-                        className="accent-[#9ED164] w-3.5 h-3.5 rounded"
-                      />
-                      <span>Загружено в ММИС / сдаю очно на паре</span>
-                    </label>
-
-                    <input
-                      type="text"
-                      value={submitNote}
-                      onChange={(e) => setSubmitNote(e.target.value)}
-                      placeholder="Комментарий преподавателю (необязательно)"
-                      className="w-full bg-[#0F141A] border border-[#344656] rounded px-2.5 py-1.5 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
-                    />
-
-                    {submitErrMsg && (
-                      <div className="text-[11px] text-[#FFB8BE]">{submitErrMsg}</div>
-                    )}
-                    {submitStatusMsg && (
-                      <div className="text-[11px] text-[#9ED164]">{submitStatusMsg}</div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={submittingWork}
-                      className="w-full py-2 px-3 rounded-lg bg-[#9ED164] text-[#111912] text-xs font-semibold hover:bg-[#B4E07F] transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>
-                        {submittingWork
-                          ? 'Отправка...'
-                          : studentSubmissionsMap.get(submitWorkKey)
-                            ? 'Обновить сдачу'
-                            : 'Отправить на проверку'}
-                      </span>
-                    </button>
-                  </form>
                 )}
               </div>
             </div>

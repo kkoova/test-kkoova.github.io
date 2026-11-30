@@ -18,7 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import { GroupRoster } from '../data/defaultRoster';
-import { LabSubmission, submitLabWork } from '../services/courseService';
+import {
+  doesSubmissionIncludeStudent,
+  LabSubmission,
+  submitLabWork,
+} from '../services/courseService';
 import {
   computeStudentSemesterSummary,
   formatGradeValue,
@@ -479,7 +483,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
     const map = new Map<string, LabSubmission>();
     if (!selectedGroup || !selectedStudent) return map;
     for (const item of labSubmissions) {
-      if (item.group === selectedGroup && item.studentName === selectedStudent) {
+      if (doesSubmissionIncludeStudent(item, selectedGroup, selectedStudent)) {
         map.set(item.workKey, item);
       }
     }
@@ -489,7 +493,6 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
   const [workKey, setWorkKey] = useState<string>('lab_1');
   const [workUrl, setWorkUrl] = useState<string>('');
   const [workNote, setWorkNote] = useState<string>('');
-  const [workInMmis, setWorkInMmis] = useState<boolean>(false);
   const [submittingWork, setSubmittingWork] = useState<boolean>(false);
   const [workSubmitMsg, setWorkSubmitMsg] = useState<string | null>(null);
   const [workSubmitErr, setWorkSubmitErr] = useState<string | null>(null);
@@ -508,7 +511,6 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
     const existing = studentSubmissionMap.get(nextKey);
     setWorkUrl(existing?.submissionUrl || '');
     setWorkNote(existing?.note || '');
-    setWorkInMmis(Boolean(existing?.submittedInMmis));
     setWorkSubmitMsg(null);
     setWorkSubmitErr(null);
   };
@@ -519,11 +521,11 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
     setWorkSubmitErr(null);
     setWorkSubmitMsg(null);
     const trimmedUrl = workUrl.trim();
-    if (!trimmedUrl && !workInMmis) {
-      setWorkSubmitErr('Укажите ссылку на работу или отметьте, что сдали в ММИС / на паре.');
+    if (!trimmedUrl) {
+      setWorkSubmitErr('Укажите ссылку на GitHub, облако или архив с работой.');
       return;
     }
-    if (trimmedUrl && !/^https?:\/\/.+/i.test(trimmedUrl)) {
+    if (!/^https?:\/\/.+/i.test(trimmedUrl)) {
       setWorkSubmitErr('Ссылка должна начинаться с http:// или https://.');
       return;
     }
@@ -536,7 +538,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
         workKey: opt.key,
         workLabel: opt.label,
         submissionUrl: trimmedUrl,
-        submittedInMmis: workInMmis,
+        submittedInMmis: false,
         note: workNote,
       });
       setWorkSubmitMsg(`${opt.label} отправлена преподавателю на проверку.`);
@@ -1025,7 +1027,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                       Быстрая сдача лабораторной или предзащиты
                     </div>
                     <div className="text-[11px] text-[#9FB0C0]">
-                      Отправьте ссылку или отметьте загрузку в ММИС — преподаватель увидит это прямо в ведомости.
+                      Отправьте ссылку на GitHub или архив (сдать работу на двоих можно в конце методички).
                     </div>
                   </div>
                   {studentSubmissionMap.get(workKey)?.status === 'pending' && (
@@ -1062,29 +1064,21 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                   </select>
                   <input
                     type="url"
+                    required
                     value={workUrl}
                     onChange={(e) => setWorkUrl(e.target.value)}
-                    placeholder="Ссылка на GitHub / облако / видео (https://...)"
+                    placeholder="Ссылка на GitHub / архив (https://...)"
                     className="sm:col-span-8 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
                   />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
-                  <label className="sm:col-span-5 flex items-center gap-2 text-xs text-[#D7E0E8] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={workInMmis}
-                      onChange={(e) => setWorkInMmis(e.target.checked)}
-                      className="accent-[#9ED164] w-4 h-4 rounded"
-                    />
-                    <span>Также загружено в ММИС / сдано на паре</span>
-                  </label>
                   <input
                     type="text"
                     value={workNote}
                     onChange={(e) => setWorkNote(e.target.value)}
                     placeholder="Комментарий (необязательно)"
-                    className="sm:col-span-4 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                    className="sm:col-span-9 bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
                   />
                   <button
                     type="submit"

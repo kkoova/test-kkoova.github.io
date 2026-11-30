@@ -523,7 +523,9 @@ export async function deleteBonusSubmission(id: string): Promise<void> {
 export interface LabSubmission {
   id: string;
   studentName: string;
+  authors?: string[];
   group: string;
+  missionId?: string;
   workKey: string;
   workLabel: string;
   submissionUrl: string;
@@ -534,6 +536,31 @@ export interface LabSubmission {
   teacherComment?: string;
   submittedAtMs: number;
   reviewedAtMs?: number | null;
+}
+
+export function getSubmissionAuthors(
+  sub: Pick<LabSubmission, 'studentName' | 'authors'>
+): string[] {
+  const raw = Array.isArray(sub.authors) && sub.authors.length > 0 ? sub.authors : [sub.studentName];
+  const unique: string[] = [];
+  for (const name of raw) {
+    const trimmed = String(name || '').trim();
+    if (trimmed && !unique.includes(trimmed)) {
+      unique.push(trimmed);
+    }
+    if (unique.length >= 2) break;
+  }
+  return unique;
+}
+
+export function doesSubmissionIncludeStudent(
+  sub: LabSubmission,
+  group: string,
+  studentName: string
+): boolean {
+  if (!group || !studentName) return false;
+  if (sub.group.trim() !== group.trim()) return false;
+  return getSubmissionAuthors(sub).includes(studentName.trim());
 }
 
 export function makeLabSubmissionId(group: string, studentName: string, workKey: string): string {
@@ -548,6 +575,8 @@ export function makeLabSubmissionId(group: string, studentName: string, workKey:
 export async function submitLabWork(params: {
   group: string;
   studentName: string;
+  authors?: string[];
+  missionId?: string;
   workKey: string;
   workLabel: string;
   submissionUrl: string;
@@ -555,11 +584,19 @@ export async function submitLabWork(params: {
   note?: string;
 }): Promise<LabSubmission> {
   const now = Date.now();
-  const id = makeLabSubmissionId(params.group, params.studentName, params.workKey);
+  const group = params.group.trim();
+  const authorsList = getSubmissionAuthors({
+    studentName: params.studentName,
+    authors: params.authors,
+  });
+  const primaryAuthor = authorsList[0] || params.studentName.trim();
+  const id = makeLabSubmissionId(group, primaryAuthor, params.workKey);
   const record: LabSubmission = {
     id,
-    group: params.group.trim(),
-    studentName: params.studentName.trim(),
+    group,
+    studentName: primaryAuthor,
+    authors: authorsList,
+    missionId: params.missionId?.trim() || undefined,
     workKey: params.workKey.trim(),
     workLabel: params.workLabel.trim(),
     submissionUrl: params.submissionUrl.trim(),
@@ -578,7 +615,9 @@ export async function submitLabWork(params: {
   getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
 
   try {
-    await setDoc(doc(db, 'godot_lab_submissions', id), record);
+    const payload: Record<string, unknown> = { ...record };
+    if (!payload.missionId) delete payload.missionId;
+    await setDoc(doc(db, 'godot_lab_submissions', id), payload);
   } catch (err) {
     console.warn('Firestore lab submission failed, saved locally:', err);
   }

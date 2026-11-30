@@ -3,13 +3,16 @@ import {
   AlertTriangle,
   ArrowLeft,
   CalendarClock,
+  Check,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Copy,
   Download,
   Edit3,
   Eye,
   GraduationCap,
+  KeyRound,
   Lock,
   Maximize2,
   MessageSquare,
@@ -35,6 +38,7 @@ import {
   deleteBonusSubmission,
   deleteLabSubmission,
   FeedbackEntry,
+  getSubmissionAuthors,
   GlobalTimerState,
   LabSubmission,
   LessonData,
@@ -45,7 +49,9 @@ import {
   WheelSpinRecord,
 } from '../services/courseService';
 import {
+  dismissPasswordResetRequest,
   makeStudentAccountId,
+  PasswordResetRequest,
   resetStudentAccountPassword,
   StudentAccount,
 } from '../services/studentAuthService';
@@ -75,6 +81,8 @@ import {
 import { QuestionEditorModal } from './QuestionEditorModal';
 import { MissionEditorPanel } from './MissionEditorPanel';
 
+const MMIS_TRANSFERRED_STORAGE_KEY = 'godot_mmis_transferred_v1';
+
 interface AdminDashboardProps {
   sessions: StudentSession[];
   violations: ViolationEvent[];
@@ -89,6 +97,7 @@ interface AdminDashboardProps {
   labSubmissions: LabSubmission[];
   wheelSpins: WheelSpinRecord[];
   studentAccounts: Record<string, StudentAccount>;
+  passwordResetRequests: PasswordResetRequest[];
   missions: Mission[];
   customDocs: Record<string, LessonData>;
   globalTimer: GlobalTimerState | null;
@@ -114,6 +123,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   labSubmissions,
   wheelSpins,
   studentAccounts,
+  passwordResetRequests = [],
   missions,
   customDocs,
   globalTimer,
@@ -173,6 +183,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [returnComment, setReturnComment] = useState<string>('');
   const [batchColKey, setBatchColKey] = useState<string>('lab_0');
   const [batchGradeVal, setBatchGradeVal] = useState<string>('5');
+
+  // MMIS Step-by-Step Transfer Assistant state
+  const [mmisModalOpen, setMmisModalOpen] = useState<boolean>(false);
+  const [mmisColKey, setMmisColKey] = useState<string>('lab_0');
+  const [mmisOnlyNonEmpty, setMmisOnlyNonEmpty] = useState<boolean>(false);
+  const [mmisTransferredMap, setMmisTransferredMap] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(MMIS_TRANSFERRED_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
 
   // Test score edit state inside Student Detail Modal
   const [modalScoreDraft, setModalScoreDraft] = useState<string>('');
@@ -572,28 +595,139 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleGradeLabSubmission = async (sub: LabSubmission, grade: GradeValue) => {
+    const authors = getSubmissionAuthors(sub);
     await reviewLabSubmission(sub.id, {
       status: 'graded',
       assignedGrade: grade,
       teacherComment: '',
     });
-    await updateStudentGradeField(sub.group, sub.studentName, (prev) => {
+
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const nextRecords = { ...gradebook.records };
+    for (const authorName of authors) {
+      const key = makeGradebookKey(sub.group, authorName);
+      const current = normalizeStudentRecord(nextRecords[key], labsTotal);
+      let updated = current;
       if (sub.workKey.startsWith('lab_')) {
         const idx = Number(sub.workKey.replace('lab_', '')) - 1;
-        if (idx >= 0 && idx < prev.labs.length) {
-          const nextLabs = [...prev.labs];
+        if (idx >= 0 && idx < current.labs.length) {
+          const nextLabs = [...current.labs];
           nextLabs[idx] = grade;
-          return { ...prev, labs: nextLabs };
+          updated = { ...current, labs: nextLabs };
         }
       } else if (sub.workKey === 'project_defense') {
-        return { ...prev, projectDefense: grade };
+        updated = { ...current, projectDefense: grade };
       }
-      return prev;
-    });
-    setGradebookMsg(
-      `${sub.studentName} (${sub.workLabel}): выставлена оценка «${formatGradeValue(grade)}» и занесена в ведомость.`
+      nextRecords[key] = updated;
+    }
+
+    await persistGradebook(
+      { ...gradebook, records: nextRecords },
+      `${authors.join(' + ')} (${sub.workLabel}): выставлена оценка «${formatGradeValue(grade)}» и занесена в ведомость.`
     );
-    window.setTimeout(() => setGradebookMsg(null), 4000);
+  };
+
+  const mmisColumnOptions = useMemo(() => {
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const cols = Array.from({ length: labsTotal }, (_, i) => ({
+      key: `lab_${i}`,
+      label: `Лабораторная №${i + 1}`,
+    }));
+    cols.push(
+      { key: 'midterm', label: 'Промежуточный тест' },
+      { key: 'attendance', label: 'Посещаемость (%)' },
+      { key: 'final', label: 'Итоговый тест №2' },
+      { key: 'defense', label: 'Предзащита проекта' },
+      { key: 'semester', label: 'Итог за семестр' }
+    );
+    return cols;
+  }, [gradebook.labsCount]);
+
+  const getMmisRowDisplay = (
+    studentName: string,
+    colKey: string
+  ): { display: string; mmisCode: string; hasValue: boolean } => {
+    if (!activeGradebookGroup) return { display: '—', mmisCode: 'Ø', hasValue: false };
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const rec = normalizeStudentRecord(
+      gradebook.records[makeGradebookKey(activeGradebookGroup.name, studentName)],
+      labsTotal
+    );
+    const sum = computeStudentSemesterSummary(rec, gradebook);
+
+    if (colKey.startsWith('lab_')) {
+      const idx = Number(colKey.replace('lab_', ''));
+      const val = rec.labs[idx] ?? null;
+      const text = formatGradeValue(val);
+      return { display: text, mmisCode: val === null ? 'Ø' : text, hasValue: val !== null };
+    }
+    if (colKey === 'midterm') {
+      const text = formatGradeValue(rec.midtermTest);
+      return {
+        display: text,
+        mmisCode: rec.midtermTest === null ? 'Ø' : text,
+        hasValue: rec.midtermTest !== null,
+      };
+    }
+    if (colKey === 'attendance') {
+      return rec.attendance !== null
+        ? { display: `${rec.attendance}%`, mmisCode: `${rec.attendance}%`, hasValue: true }
+        : { display: '—', mmisCode: 'Ø', hasValue: false };
+    }
+    if (colKey === 'final') {
+      if (sum.needsFinalTest === false) {
+        return { display: 'Освобождён', mmisCode: 'У / Осв.', hasValue: true };
+      }
+      const text = formatGradeValue(rec.finalTest);
+      return {
+        display: text,
+        mmisCode: rec.finalTest === null ? 'Ø' : text,
+        hasValue: rec.finalTest !== null,
+      };
+    }
+    if (colKey === 'defense') {
+      const text = formatGradeValue(rec.projectDefense);
+      return {
+        display: text,
+        mmisCode: rec.projectDefense === null ? 'Ø' : text,
+        hasValue: rec.projectDefense !== null,
+      };
+    }
+    return {
+      display: sum.semesterGradeShort,
+      mmisCode: sum.semesterGradeShort,
+      hasValue: sum.semesterGradeShort !== '—',
+    };
+  };
+
+  const toggleMmisRowTransferred = (groupName: string, colKey: string, studentName: string) => {
+    const k = `${groupName}::${colKey}::${studentName}`;
+    setMmisTransferredMap((prev) => {
+      const next = { ...prev, [k]: !prev[k] };
+      if (!next[k]) delete next[k];
+      try {
+        localStorage.setItem(MMIS_TRANSFERRED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const resetMmisMarksForGroupCol = (groupName: string, colKey: string) => {
+    const prefix = `${groupName}::${colKey}::`;
+    setMmisTransferredMap((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      try {
+        localStorage.setItem(MMIS_TRANSFERRED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
   const pendingLabCount = useMemo(
@@ -974,13 +1108,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('roster')}
-              className={`py-3.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              className={`py-3.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
                 activeTab === 'roster'
                   ? 'border-[#9ED164] text-[#9ED164]'
                   : 'border-transparent text-[#8EA0B0] hover:text-white'
               }`}
             >
-              Группы и студенты ({roster.length})
+              <span>Группы и студенты ({roster.length})</span>
+              {passwordResetRequests.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-[#E06C75] text-[#1A0D0F] text-[10px] font-mono font-bold tabular-nums">
+                  {passwordResetRequests.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1021,6 +1160,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {passwordResetRequests.length > 0 && activeTab !== 'roster' && (
+        <div className="bg-[#251A14] border-b border-[#E5A454]/45 px-6 py-2.5">
+          <div className="max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-[#F3D3A7]">
+              <KeyRound className="w-4 h-4 text-[#E5A454] shrink-0" />
+              <span>
+                Запросы на сброс пароля от студентов:{' '}
+                <strong>
+                  {passwordResetRequests
+                    .slice(0, 3)
+                    .map((r) => `${r.studentName} (${r.group})`)
+                    .join(', ')}
+                  {passwordResetRequests.length > 3
+                    ? ` и ещё ${passwordResetRequests.length - 3}`
+                    : ''}
+                </strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('roster')}
+              className="px-3 py-1 rounded bg-[#E5A454] text-[#1A1308] font-semibold hover:bg-[#F0B469] cursor-pointer"
+            >
+              Открыть запросы
+            </button>
+          </div>
+        </div>
+      )}
 
       {showRulesHelp && (
         <div className="bg-[#1C1812] border-b border-[#E5A454]/40 px-6 py-4">
@@ -1700,7 +1868,7 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
               <div className="p-5 border-b border-[#24322B] flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2 text-xs font-mono text-[#9ED164] mb-1">
-                    <span>Очередь сдачи работ (вместо/вместе с ММИС)</span>
+                    <span>Очередь сдачи работ из методичек</span>
                     {pendingLabCount > 0 && (
                       <span className="px-2 py-0.5 rounded bg-[#E5A454] text-[#1A1308] text-[10px] font-bold tabular-nums">
                         На проверке: {pendingLabCount}
@@ -1711,7 +1879,7 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                     Приём лабораторных и предзащиты в 1 клик
                   </h2>
                   <p className="text-xs text-[#9FB0C0] mt-0.5">
-                    Студенты отправляют ссылки или отметку «Загружено в ММИС» прямо из миссий — оценка сразу попадает в ведомость ниже.
+                    Студенты сдают ссылки в конце каждой методички (один или вдвоём) — оценка ставится всем указанным авторам сразу в ведомость ниже.
                   </p>
                 </div>
 
@@ -1749,21 +1917,25 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                       : 'Студенты ещё не отправляли работы через портал.'}
                   </div>
                 ) : (
-                  visibleLabSubmissions.map((sub) => (
+                  visibleLabSubmissions.map((sub) => {
+                    const authors = getSubmissionAuthors(sub);
+                    return (
                     <div
                       key={sub.id}
                       className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-white">{sub.studentName}</span>
+                          <span className="font-semibold text-white">
+                            {authors.join(' + ')}
+                          </span>
                           <span className="font-mono text-[#8EA0B0]">{sub.group}</span>
                           <span className="px-2 py-0.5 rounded bg-[#1E2B23] border border-[#45634D] text-[#CBEF9C] font-mono">
                             {sub.workLabel}
                           </span>
-                          {sub.submittedInMmis && (
+                          {authors.length === 2 && (
                             <span className="px-2 py-0.5 rounded bg-[#1B2531] border border-[#38597C] text-[#9ED3FF] font-mono">
-                              ММИС / очно
+                              Вдвоём
                             </span>
                           )}
                           {sub.status === 'graded' && sub.assignedGrade && (
@@ -1855,7 +2027,8 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                         </div>
                       )}
                     </div>
-                  ))
+                  );
+                  })
                 )}
               </div>
             </div>
@@ -1879,6 +2052,15 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => setMmisModalOpen(true)}
+                    disabled={!activeGradebookGroup}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#9ED164] text-[#111912] text-xs font-bold hover:bg-[#B4E07F] cursor-pointer disabled:opacity-40"
+                  >
+                    <ClipboardCheck className="w-3.5 h-3.5" />
+                    <span>Перенос в ММИС (по списку)</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handlePullTestScores}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#344656] bg-[#11171D] text-xs font-medium text-[#CBEF9C] hover:border-[#9ED164] cursor-pointer"
                   >
@@ -1892,7 +2074,7 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#344656] bg-[#11171D] text-xs font-medium text-[#9ED3FF] hover:border-[#7CC4FA] cursor-pointer disabled:opacity-40"
                   >
                     <Copy className="w-3.5 h-3.5" />
-                    <span>Копировать для ММИС / Excel</span>
+                    <span>Копировать для Excel</span>
                   </button>
                   <button
                     type="button"
@@ -2662,6 +2844,56 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
             </div>
 
             <div className="lg:col-span-8 space-y-4">
+              {passwordResetRequests.length > 0 && (
+                <div className="p-5 rounded-xl border border-[#E5A454]/50 bg-[#1F1812] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm font-bold text-[#F3D3A7]">
+                      <KeyRound className="w-4 h-4 text-[#E5A454]" />
+                      <span>Запросы студентов на сброс пароля ({passwordResetRequests.length})</span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#D8C2A2]">
+                      После сброса студент сможет задать новый пароль сам
+                    </span>
+                  </div>
+                  <div className="divide-y divide-[#33271B]">
+                    {passwordResetRequests.map((req) => (
+                      <div
+                        key={req.id}
+                        className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div>
+                          <span className="font-semibold text-white">{req.studentName}</span>
+                          <span className="mx-2 text-[#6C7E8E]">·</span>
+                          <span className="font-mono text-[#9ED164]">{req.group}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await resetStudentAccountPassword(req.accountId);
+                              setRosterSaveMsg(
+                                `Пароль для «${req.studentName}» сброшен — студент может задать новый при входе.`
+                              );
+                              window.setTimeout(() => setRosterSaveMsg(null), 4000);
+                            }}
+                            className="px-3 py-1.5 rounded bg-[#9ED164] text-[#111912] font-semibold hover:bg-[#B4E07F] cursor-pointer"
+                          >
+                            Сбросить пароль
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void dismissPasswordResetRequest(req.accountId)}
+                            className="px-2.5 py-1.5 rounded border border-[#4A3B28] text-[#D8C2A2] hover:text-white cursor-pointer"
+                          >
+                            Отклонить
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {rosterSaveMsg && (
                 <div className="p-3 rounded-lg border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C]">
                   {rosterSaveMsg}
@@ -3102,6 +3334,176 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
           </div>
         </div>
       )}
+
+      {/* MMIS Step-by-Step Transfer Assistant Modal */}
+      {mmisModalOpen && activeGradebookGroup && (() => {
+        const allRows = activeGradebookGroup.students.map((st, idx) => {
+          const info = getMmisRowDisplay(st, mmisColKey);
+          const markKey = `${activeGradebookGroup.name}::${mmisColKey}::${st}`;
+          return {
+            index: idx + 1,
+            studentName: st,
+            transferred: Boolean(mmisTransferredMap[markKey]),
+            ...info,
+          };
+        });
+        const shownRows = mmisOnlyNonEmpty ? allRows.filter((r) => r.hasValue) : allRows;
+        const doneCount = shownRows.filter((r) => r.transferred).length;
+        const activeColLabel =
+          mmisColumnOptions.find((c) => c.key === mmisColKey)?.label || mmisColKey;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setMmisModalOpen(false)}
+          >
+            <div
+              className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-xl border border-[#4A683B] bg-[#161E27] shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="p-5 border-b border-[#24303C] bg-[#131A22] flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-mono text-[#9ED164]">
+                    <ClipboardCheck className="w-4 h-4" />
+                    <span>Помощник переноса в ММИС · {activeGradebookGroup.name}</span>
+                  </div>
+                  <h2 className="text-lg font-bold text-white">{activeColLabel}</h2>
+                  <p className="text-xs text-[#9FB0C0]">
+                    Открывайте выпадающие списки в ММИС по очереди и отмечайте перенесённые строки здесь, чтобы не сбиться.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMmisModalOpen(false)}
+                  className="p-2 rounded-md border border-[#2A3744] text-[#8EA0B0] hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 border-b border-[#24303C] bg-[#11171D] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    value={mmisColKey}
+                    onChange={(e) => setMmisColKey(e.target.value)}
+                    className="bg-[#0F141A] border border-[#344656] rounded-md px-3 py-1.5 text-xs font-medium text-white focus:outline-none focus:border-[#9ED164]"
+                  >
+                    {mmisColumnOptions.map((c) => (
+                      <option key={c.key} value={c.key}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-[#D7E0E8] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mmisOnlyNonEmpty}
+                      onChange={(e) => setMmisOnlyNonEmpty(e.target.checked)}
+                      className="accent-[#9ED164] w-4 h-4 rounded"
+                    />
+                    <span>Только с оценками</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2.5 text-xs font-mono tabular-nums">
+                  <span className="text-[#9ED164]">
+                    Перенесено: {doneCount} / {shownRows.length}
+                  </span>
+                  {doneCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => resetMmisMarksForGroupCol(activeGradebookGroup.name, mmisColKey)}
+                      className="px-2.5 py-1 rounded border border-[#344656] text-[#9FB0C0] hover:text-white cursor-pointer"
+                    >
+                      Сбросить галочки
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-1.5 bg-[#0F141A]">
+                <div
+                  className="h-full bg-[#9ED164] transition-all duration-200"
+                  style={{
+                    width: `${shownRows.length > 0 ? Math.round((doneCount / shownRows.length) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-[#1F2A35]">
+                {shownRows.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-[#8EA0B0]">
+                    В выбранном столбце пока нет выставленных оценок.
+                  </div>
+                ) : (
+                  shownRows.map((row) => (
+                    <button
+                      key={row.studentName}
+                      type="button"
+                      onClick={() =>
+                        toggleMmisRowTransferred(
+                          activeGradebookGroup.name,
+                          mmisColKey,
+                          row.studentName
+                        )
+                      }
+                      className={`w-full px-5 py-3 flex items-center justify-between gap-4 text-left transition-colors cursor-pointer ${
+                        row.transferred
+                          ? 'bg-[#131C16] opacity-65'
+                          : 'hover:bg-[#1C2530]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${
+                            row.transferred
+                              ? 'bg-[#9ED164] border-[#9ED164] text-[#111912]'
+                              : 'border-[#45586B] bg-[#0F141A]'
+                          }`}
+                        >
+                          {row.transferred && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="font-mono text-xs text-[#7C8D9C] tabular-nums w-6 shrink-0">
+                          {String(row.index).padStart(2, '0')}
+                        </span>
+                        <span
+                          className={`text-sm font-semibold truncate ${
+                            row.transferred ? 'line-through text-[#8EA0B0]' : 'text-white'
+                          }`}
+                        >
+                          {row.studentName}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="text-[11px] font-mono text-[#7C8D9C]">
+                          в ММИС:
+                        </span>
+                        <span
+                          className={`min-w-[44px] text-center px-2.5 py-1 rounded border font-mono text-sm font-bold tabular-nums ${
+                            row.display === '5' || row.display === 'Зч' || row.display === 'Зачёт' || row.display === 'Освобождён'
+                              ? 'bg-[#1D2D21] border-[#4E7A45] text-[#CBEF9C]'
+                              : row.display === '4'
+                                ? 'bg-[#172634] border-[#396187] text-[#9ED3FF]'
+                                : row.display === '3'
+                                  ? 'bg-[#261E14] border-[#78572D] text-[#F3D3A7]'
+                                  : row.display === '2' || row.display === 'Долг'
+                                    ? 'bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                    : 'bg-[#0F141A] border-[#2A3744] text-[#7C8D9C]'
+                          }`}
+                        >
+                          {row.mmisCode}
+                        </span>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

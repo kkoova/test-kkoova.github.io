@@ -1,13 +1,43 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Check, Clock, Copy, ExternalLink, Skull } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
+  Link2,
+  Send,
+  Skull,
+  Users,
+} from 'lucide-react';
+import { GroupRoster } from '../data/defaultRoster';
+import {
+  doesSubmissionIncludeStudent,
   fetchLessonDoc,
+  getSubmissionAuthors,
+  LabSubmission,
   LessonData,
+  Mission,
+  submitLabWork,
   triggerGlobalTimer,
 } from '../services/courseService';
+import {
+  formatGradeValue,
+  GradebookConfig,
+  makeGradebookKey,
+  normalizeStudentRecord,
+} from '../services/telemetryService';
+
+const STEPS_STORAGE_KEY = 'mobile_godot_steps_progress_v1';
 
 interface LessonViewProps {
   docName: string;
+  missions: Mission[];
+  roster: GroupRoster[];
+  gradebook: GradebookConfig;
+  labSubmissions: LabSubmission[];
+  lockedStudent: { group: string; studentName: string } | null;
   isAdmin: boolean;
   onBack: () => void;
 }
@@ -35,7 +65,16 @@ function getGodotNodeColor(type: string): string {
   return '#8EA0B0';
 }
 
-export const LessonView: React.FC<LessonViewProps> = ({ docName, isAdmin, onBack }) => {
+export const LessonView: React.FC<LessonViewProps> = ({
+  docName,
+  missions,
+  roster,
+  gradebook,
+  labSubmissions,
+  lockedStudent,
+  isAdmin,
+  onBack,
+}) => {
   const [lesson, setLesson] = useState<LessonData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -69,6 +108,178 @@ export const LessonView: React.FC<LessonViewProps> = ({ docName, isAdmin, onBack
       setCopiedId(id);
       window.setTimeout(() => setCopiedId(null), 1800);
     });
+  };
+
+  // Resolve matching mission and automatic Lab # / workKey from data.json order
+  const missionIdx = useMemo(
+    () => missions.findIndex((m) => m.tutorial_url === docName),
+    [missions, docName]
+  );
+  const matchedMission = missionIdx >= 0 ? missions[missionIdx] : null;
+  const labsCount = Math.max(1, gradebook.labsCount || 6);
+
+  const workMeta = useMemo(() => {
+    if (missionIdx >= 0 && missionIdx < labsCount) {
+      return {
+        workKey: `lab_${missionIdx + 1}`,
+        workLabel: `Лабораторная №${missionIdx + 1}`,
+        labIndex: missionIdx,
+        missionTitle: matchedMission?.title || docName,
+      };
+    }
+    if (matchedMission?.id === 'm10_custom' || docName.trim() === '10.json') {
+      return {
+        workKey: 'project_defense',
+        workLabel: 'Предзащита проекта',
+        labIndex: -1,
+        missionTitle: matchedMission?.title || '10. Свой проект',
+      };
+    }
+    if (matchedMission) {
+      return {
+        workKey: `mission_${matchedMission.id}`,
+        workLabel: matchedMission.title,
+        labIndex: -1,
+        missionTitle: matchedMission.title,
+      };
+    }
+    return {
+      workKey: `doc_${docName.replace(/\.json$/i, '')}`,
+      workLabel: `Работа (${docName})`,
+      labIndex: -1,
+      missionTitle: docName,
+    };
+  }, [missionIdx, labsCount, matchedMission, docName]);
+
+  // Submission state (max 2 students from the same group)
+  const [selectedGroup, setSelectedGroup] = useState<string>(
+    () => lockedStudent?.group || roster[0]?.name || ''
+  );
+  const [author1, setAuthor1] = useState<string>(() => lockedStudent?.studentName || '');
+  const [author2, setAuthor2] = useState<string>('');
+  const [submissionUrl, setSubmissionUrl] = useState<string>('');
+  const [note, setNote] = useState<string>('');
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [submitErr, setSubmitErr] = useState<string | null>(null);
+  const [submitOk, setSubmitOk] = useState<string | null>(null);
+
+  const activeGroup = lockedStudent?.group || selectedGroup;
+  const activeAuthor1 = lockedStudent?.studentName || author1;
+
+  useEffect(() => {
+    if (lockedStudent) {
+      setSelectedGroup(lockedStudent.group);
+      setAuthor1(lockedStudent.studentName);
+    } else if (!selectedGroup && roster[0]?.name) {
+      setSelectedGroup(roster[0].name);
+    }
+  }, [lockedStudent, roster, selectedGroup]);
+
+  const studentsInGroup = useMemo(() => {
+    return roster.find((g) => g.name === activeGroup)?.students || [];
+  }, [roster, activeGroup]);
+
+  const existingSubmission = useMemo(() => {
+    if (!activeGroup || !activeAuthor1) return null;
+    return (
+      labSubmissions.find(
+        (s) =>
+          doesSubmissionIncludeStudent(s, activeGroup, activeAuthor1) &&
+          (s.workKey === workMeta.workKey ||
+            (matchedMission ? s.missionId === matchedMission.id : false))
+      ) || null
+    );
+  }, [labSubmissions, activeGroup, activeAuthor1, workMeta.workKey, matchedMission]);
+
+  useEffect(() => {
+    if (existingSubmission) {
+      setSubmissionUrl(existingSubmission.submissionUrl || '');
+      setNote(existingSubmission.note || '');
+      const others = getSubmissionAuthors(existingSubmission).filter(
+        (name) => name !== activeAuthor1
+      );
+      setAuthor2(others[0] || '');
+    } else {
+      setSubmissionUrl('');
+      setNote('');
+      setAuthor2('');
+    }
+    setSubmitErr(null);
+    setSubmitOk(null);
+  }, [docName, existingSubmission?.id, activeAuthor1]);
+
+  const currentGrade = useMemo(() => {
+    if (!activeGroup || !activeAuthor1) return null;
+    const raw = gradebook.records[makeGradebookKey(activeGroup, activeAuthor1)];
+    const rec = normalizeStudentRecord(raw, labsCount);
+    if (workMeta.labIndex >= 0 && workMeta.labIndex < rec.labs.length) {
+      return rec.labs[workMeta.labIndex];
+    }
+    if (workMeta.workKey === 'project_defense') {
+      return rec.projectDefense;
+    }
+    return null;
+  }, [activeGroup, activeAuthor1, gradebook.records, labsCount, workMeta.labIndex, workMeta.workKey]);
+
+  const markMissionStepsCompleted = () => {
+    if (!matchedMission || matchedMission.steps.length === 0) return;
+    try {
+      const raw = localStorage.getItem(STEPS_STORAGE_KEY);
+      const map: Record<string, number[]> = raw ? JSON.parse(raw) : {};
+      map[matchedMission.id] = matchedMission.steps.map((_, idx) => idx);
+      localStorage.setItem(STEPS_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSubmitLessonWork = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitErr(null);
+    setSubmitOk(null);
+
+    if (!activeGroup || !activeAuthor1) {
+      setSubmitErr('Выберите группу и хотя бы одного студента, выполнившего работу.');
+      return;
+    }
+
+    const urlTrimmed = submissionUrl.trim();
+    if (!urlTrimmed) {
+      setSubmitErr('Укажите ссылку на GitHub, Яндекс.Диск, Google Drive или архив с проектом.');
+      return;
+    }
+    if (!/^https?:\/\/.+/i.test(urlTrimmed)) {
+      setSubmitErr('Ссылка должна начинаться с http:// или https://.');
+      return;
+    }
+
+    const authors = [activeAuthor1];
+    if (author2 && author2 !== activeAuthor1) {
+      authors.push(author2);
+    }
+
+    setSubmitting(true);
+    try {
+      await submitLabWork({
+        group: activeGroup,
+        studentName: activeAuthor1,
+        authors,
+        missionId: matchedMission?.id,
+        workKey: workMeta.workKey,
+        workLabel: workMeta.workLabel,
+        submissionUrl: urlTrimmed,
+        submittedInMmis: false,
+        note,
+      });
+      markMissionStepsCompleted();
+      setSubmitOk(
+        authors.length === 2
+          ? `${workMeta.workLabel} отправлена для двоих (${authors.join(' + ')}) и отмечена выполненной на карте!`
+          : `${workMeta.workLabel} отправлена на проверку и отмечена выполненной на карте!`
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const isTenthEasterEgg = docName.trim() === '10.json';
@@ -345,6 +556,217 @@ export const LessonView: React.FC<LessonViewProps> = ({ docName, isAdmin, onBack
             ))}
           </div>
         </>
+      )}
+
+      {/* Universal End-of-Lesson Work Submission Block */}
+      {!loading && (
+        <section className="rounded-xl border border-[#4A683B] bg-gradient-to-br from-[#17231A] to-[#151D25] p-6 sm:p-7 space-y-5 shadow-xl">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#293A2E] pb-4">
+            <div className="space-y-1">
+              <div className="text-xs font-mono text-[#9ED164]">
+                Завершение методички · {workMeta.workLabel}
+              </div>
+              <h2 className="text-lg sm:text-xl font-bold text-white">
+                Сдача работы преподавателю
+              </h2>
+              <p className="text-xs text-[#9FB0C0]">
+                Работа автоматически привяжется к «{workMeta.workLabel}» ({workMeta.missionTitle}) и отметится выполненной в карте миссий.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {currentGrade !== null && currentGrade !== undefined ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#4E7A45] bg-[#1D2D21] text-xs font-mono font-bold text-[#CBEF9C]">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Оценка: {formatGradeValue(currentGrade)}</span>
+                </span>
+              ) : existingSubmission?.status === 'pending' ? (
+                <span className="px-3 py-1.5 rounded-md border border-[#E5A454]/50 bg-[#251E15] text-xs font-mono text-[#F3D3A7]">
+                  На проверке
+                </span>
+              ) : existingSubmission?.status === 'returned' ? (
+                <span className="px-3 py-1.5 rounded-md border border-[#7D3A42] bg-[#2D181B] text-xs font-mono text-[#FFB8BE]">
+                  На доработке
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {existingSubmission?.status === 'returned' && existingSubmission.teacherComment && (
+            <div className="p-3.5 rounded-lg border border-[#7D3A42] bg-[#2D181B] text-xs text-[#FFB8BE]">
+              <strong className="text-white">Замечание преподавателя: </strong>
+              {existingSubmission.teacherComment}
+            </div>
+          )}
+
+          <form onSubmit={handleSubmitLessonWork} className="space-y-4">
+            {/* Group & Authors (up to 2) */}
+            <div className="p-4 rounded-lg border border-[#2A3744] bg-[#11171D] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Users className="w-4 h-4 text-[#9ED164]" />
+                  <span>Кто выполнил работу (максимум 2 человека)</span>
+                </div>
+                <span className="text-[11px] font-mono text-[#8EA0B0]">
+                  Оценка ставится обоим участникам
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {lockedStudent ? (
+                  <div>
+                    <label className="block text-[11px] font-mono text-[#8EA0B0] mb-1">
+                      Автор 1 (вы)
+                    </label>
+                    <div className="px-3 py-2 rounded-md border border-[#344656] bg-[#161E27] text-xs font-medium text-[#CBEF9C]">
+                      {lockedStudent.studentName} · {lockedStudent.group}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-mono text-[#8EA0B0] mb-1">
+                        Группа
+                      </label>
+                      <select
+                        value={selectedGroup}
+                        onChange={(e) => {
+                          setSelectedGroup(e.target.value);
+                          setAuthor1('');
+                          setAuthor2('');
+                        }}
+                        className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                      >
+                        {roster.map((g) => (
+                          <option key={g.id} value={g.name}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-mono text-[#8EA0B0] mb-1">
+                        Автор 1
+                      </label>
+                      <select
+                        value={author1}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setAuthor1(nextVal);
+                          if (author2 === nextVal) setAuthor2('');
+                        }}
+                        className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                      >
+                        <option value="">Выберите студента...</option>
+                        {studentsInGroup.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-mono text-[#8EA0B0] mb-1">
+                    Автор 2 (напарник из группы — необязательно)
+                  </label>
+                  <select
+                    value={author2}
+                    disabled={!activeGroup || !activeAuthor1}
+                    onChange={(e) => setAuthor2(e.target.value)}
+                    className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164] disabled:opacity-45"
+                  >
+                    <option value="">Только я (1 человек)</option>
+                    {studentsInGroup
+                      .filter((st) => st !== activeAuthor1)
+                      .map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Link to GitHub / Archive */}
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-mono text-[#8EA0B0] mb-1.5">
+                  Ссылка на GitHub или архив с проектом
+                </label>
+                <div className="relative">
+                  <Link2 className="w-4 h-4 text-[#6C7E8E] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="url"
+                    required
+                    value={submissionUrl}
+                    onChange={(e) => setSubmissionUrl(e.target.value)}
+                    placeholder="https://github.com/username/project или ссылка на архив (Яндекс.Диск / Google Drive)"
+                    className="w-full bg-[#0F141A] border border-[#344656] rounded-lg pl-10 pr-3.5 py-2.5 text-sm text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-mono text-[#8EA0B0] mb-1.5">
+                  Комментарий к работе (необязательно)
+                </label>
+                <input
+                  type="text"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Например: добавили свои спрайты или что нужно учесть при запуске"
+                  className="w-full bg-[#0F141A] border border-[#344656] rounded-lg px-3.5 py-2.5 text-sm text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                />
+              </div>
+            </div>
+
+            {submitErr && (
+              <div className="p-3 rounded-lg border border-[#E06C75]/50 bg-[#2D181B] text-xs text-[#FFB8BE]">
+                {submitErr}
+              </div>
+            )}
+
+            {submitOk && (
+              <div className="p-3 rounded-lg border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C]">
+                {submitOk}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {existingSubmission ? (
+                <span className="text-xs text-[#9FB0C0]">
+                  Отправлено для:{' '}
+                  <strong className="text-white">
+                    {getSubmissionAuthors(existingSubmission).join(' + ')}
+                  </strong>
+                </span>
+              ) : (
+                <span className="text-xs text-[#8EA0B0]">
+                  После отправки статус сразу обновится в карте миссий
+                </span>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#9ED164] text-[#111912] text-sm font-bold hover:bg-[#B4E07F] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Send className="w-4 h-4" />
+                <span>
+                  {submitting
+                    ? 'Отправка...'
+                    : existingSubmission
+                      ? 'Обновить отправленную работу'
+                      : 'Сдать работу преподавателю'}
+                </span>
+              </button>
+            </div>
+          </form>
+        </section>
       )}
     </div>
   );

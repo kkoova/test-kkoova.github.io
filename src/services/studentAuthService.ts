@@ -26,7 +26,16 @@ export interface StudentSessionUser {
 
 const LOCAL_ACCOUNTS_KEY = 'mobile_godot_student_accounts_v1';
 const LOCAL_CURRENT_STUDENT_KEY = 'mobile_godot_current_student_v1';
+const LOCAL_RESET_REQUESTS_KEY = 'mobile_godot_password_reset_requests_v1';
 const STUDENT_AUTH_CHANNEL = 'mobile_godot_student_auth_v1';
+
+export interface PasswordResetRequest {
+  id: string;
+  accountId: string;
+  group: string;
+  studentName: string;
+  requestedAtMs: number;
+}
 
 let authChannel: BroadcastChannel | null = null;
 function getAuthChannel(): BroadcastChannel | null {
@@ -278,6 +287,112 @@ export async function loginOrRegisterStudent(params: {
   return { ok: true, isNew: true, session };
 }
 
+function readLocalResetRequests(): PasswordResetRequest[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_RESET_REQUESTS_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalResetRequests(items: PasswordResetRequest[]) {
+  try {
+    localStorage.setItem(LOCAL_RESET_REQUESTS_KEY, JSON.stringify(items));
+    getAuthChannel()?.postMessage({ kind: 'reset_requests_update', items });
+  } catch {
+    // ignore
+  }
+}
+
+export async function requestStudentPasswordReset(params: {
+  group: string;
+  studentName: string;
+}): Promise<PasswordResetRequest> {
+  const group = params.group.trim();
+  const studentName = params.studentName.trim();
+  const accountId = makeStudentAccountId(group, studentName);
+  const req: PasswordResetRequest = {
+    id: accountId,
+    accountId,
+    group,
+    studentName,
+    requestedAtMs: Date.now(),
+  };
+
+  const nextLocal = [
+    req,
+    ...readLocalResetRequests().filter((r) => r.id !== accountId),
+  ];
+  writeLocalResetRequests(nextLocal);
+
+  try {
+    await setDoc(doc(db, 'godot_password_reset_requests', accountId), req);
+  } catch (err) {
+    console.warn('Firestore password reset request failed, saved locally:', err);
+  }
+
+  return req;
+}
+
+export function subscribePasswordResetRequests(
+  onUpdate: (items: PasswordResetRequest[]) => void
+): () => void {
+  onUpdate(readLocalResetRequests());
+
+  const unsubFirestore = onSnapshot(
+    collection(db, 'godot_password_reset_requests'),
+    (snap) => {
+      const map = new Map<string, PasswordResetRequest>();
+      for (const l of readLocalResetRequests()) map.set(l.id, l);
+      snap.docs.forEach((d) => {
+        const data = d.data() as PasswordResetRequest;
+        if (data?.id) map.set(data.id, data);
+      });
+      const merged = Array.from(map.values()).sort(
+        (a, b) => b.requestedAtMs - a.requestedAtMs
+      );
+      writeLocalResetRequests(merged);
+      onUpdate(merged);
+    },
+    () => {
+      onUpdate(readLocalResetRequests());
+    }
+  );
+
+  const ch = getAuthChannel();
+  const handleChannel = (ev: MessageEvent) => {
+    if (ev.data?.kind === 'reset_requests_update' && Array.isArray(ev.data.items)) {
+      onUpdate(ev.data.items);
+    }
+  };
+  ch?.addEventListener('message', handleChannel);
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key === LOCAL_RESET_REQUESTS_KEY) {
+      onUpdate(readLocalResetRequests());
+    }
+  };
+  window.addEventListener('storage', handleStorage);
+
+  return () => {
+    unsubFirestore();
+    ch?.removeEventListener('message', handleChannel);
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
+export async function dismissPasswordResetRequest(accountId: string): Promise<void> {
+  const nextLocal = readLocalResetRequests().filter((r) => r.id !== accountId);
+  writeLocalResetRequests(nextLocal);
+
+  try {
+    await deleteDoc(doc(db, 'godot_password_reset_requests', accountId));
+  } catch {
+    // ignore
+  }
+}
+
 export async function resetStudentAccountPassword(accountId: string): Promise<void> {
   const localMap = readLocalAccounts();
   delete localMap[accountId];
@@ -288,4 +403,6 @@ export async function resetStudentAccountPassword(accountId: string): Promise<vo
   } catch {
     // ignore
   }
+
+  await dismissPasswordResetRequest(accountId);
 }

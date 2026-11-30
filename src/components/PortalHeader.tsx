@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Eye, LogIn, LogOut, Monitor, ShieldCheck, Users } from 'lucide-react';
+import { Eye, LogOut, Monitor, ShieldCheck, Users } from 'lucide-react';
 
 export type PortalSection = 'course' | 'project' | 'test' | 'bonus' | 'adhd' | 'casino';
 
@@ -139,104 +139,106 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
           )}
         </div>
 
-        {/* Zone 2: Concise single-line navigation links */}
-        <nav className="hidden lg:flex items-center gap-4 xl:gap-5 text-xs font-medium text-[#9FB0C0]">
-          <button
-            type="button"
-            onClick={() => onNavigate('course')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'course'
-                ? 'border-[#9ED164] text-[#F1F6FA]'
-                : 'border-transparent hover:text-white'
-            }`}
-          >
-            {isSignedIn ? 'Карта миссий' : 'Главная и вход'}
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('project')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'project'
-                ? 'border-[#9ED164] text-[#F1F6FA]'
-                : 'border-transparent hover:text-white'
-            }`}
-          >
-            Зачёт и проект
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('test')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'test'
-                ? 'border-[#9ED164] text-[#F1F6FA]'
-                : 'border-transparent hover:text-white'
-            }`}
-          >
-            Тестирования
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('bonus')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'bonus'
-                ? 'border-[#9ED164] text-[#F1F6FA]'
-                : 'border-transparent hover:text-white'
-            }`}
-          >
-            Доп. задание
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('adhd')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'adhd'
-                ? 'border-[#7CC4FA] text-[#F1F6FA]'
-                : 'border-transparent hover:text-[#7CC4FA]'
-            }`}
-          >
-            СДВГ-зона
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('casino')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeSection === 'casino'
-                ? 'border-[#E5A454] text-[#F3D3A7]'
-                : 'border-transparent hover:text-[#E5A454]'
-            }`}
-          >
-            Колесо удачи
-          </button>
-          {isSignedIn && (
-            <>
-              <button
-                type="button"
-                onClick={onOpenProfile}
-                className="py-1 border-b-2 border-transparent hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Профиль
-              </button>
-              <button
-                type="button"
-                onClick={onOpenFeedback}
-                className="py-1 border-b-2 border-transparent hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Идея урока
-              </button>
-            </>
-          )}
-          {isAdmin && (
-            <a
-              href="?view=monitor"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 py-1 border-b-2 border-transparent hover:text-[#9ED164] transition-colors whitespace-nowrap shrink-0"
+        {/* Zone 2: Concise single-line navigation links (hidden on start screen before sign-in) */}
+        {(isSignedIn || isAdmin) && (
+          <nav className="hidden lg:flex items-center gap-4 xl:gap-5 text-xs font-medium text-[#9FB0C0]">
+            <button
+              type="button"
+              onClick={() => onNavigate('course')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'course'
+                  ? 'border-[#9ED164] text-[#F1F6FA]'
+                  : 'border-transparent hover:text-white'
+              }`}
             >
-              <Monitor className="w-3.5 h-3.5" />
-              <span>2-й экран</span>
-            </a>
-          )}
-        </nav>
+              Карта миссий
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('project')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'project'
+                  ? 'border-[#9ED164] text-[#F1F6FA]'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              Зачёт и проект
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('test')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'test'
+                  ? 'border-[#9ED164] text-[#F1F6FA]'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              Тестирования
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('bonus')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'bonus'
+                  ? 'border-[#9ED164] text-[#F1F6FA]'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              Доп. задание
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('adhd')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'adhd'
+                  ? 'border-[#7CC4FA] text-[#F1F6FA]'
+                  : 'border-transparent hover:text-[#7CC4FA]'
+              }`}
+            >
+              СДВГ-зона
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('casino')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'casino'
+                  ? 'border-[#E5A454] text-[#F3D3A7]'
+                  : 'border-transparent hover:text-[#E5A454]'
+              }`}
+            >
+              Колесо удачи
+            </button>
+            {isSignedIn && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenProfile}
+                  className="py-1 border-b-2 border-transparent hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Профиль
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenFeedback}
+                  className="py-1 border-b-2 border-transparent hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Идея урока
+                </button>
+              </>
+            )}
+            {isAdmin && (
+              <a
+                href="?view=monitor"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 py-1 border-b-2 border-transparent hover:text-[#9ED164] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                <span>2-й экран</span>
+              </a>
+            )}
+          </nav>
+        )}
 
         {/* Zone 3: Primary Account / Admin Action */}
         <div className="flex items-center gap-2.5 shrink-0">
@@ -290,97 +292,87 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
                 </button>
               )}
             </div>
-          ) : (
-            !isStudentPreviewMode && (
-              <button
-                type="button"
-                disabled={authLoading}
-                onClick={onSignIn}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#9ED164] text-[#111912] text-xs font-semibold hover:bg-[#B4E07F] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{authLoading ? 'Вход...' : 'Войти в аккаунт'}</span>
-              </button>
-            )
-          )}
+          ) : null}
         </div>
       </div>
 
-      {/* Mobile / Tablet navigation strip */}
-      <div className="flex lg:hidden items-center gap-4 px-6 pb-3 overflow-x-auto text-xs font-medium text-[#9FB0C0]">
-        <button
-          type="button"
-          onClick={() => onNavigate('course')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'course' ? 'text-[#9ED164] font-semibold' : ''
-          }`}
-        >
-          {isSignedIn ? 'Карта миссий' : 'Главная и вход'}
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('project')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'project' ? 'text-[#9ED164] font-semibold' : ''
-          }`}
-        >
-          Зачёт и проект
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('test')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'test' ? 'text-[#9ED164] font-semibold' : ''
-          }`}
-        >
-          Тестирования
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('bonus')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'bonus' ? 'text-[#9ED164] font-semibold' : ''
-          }`}
-        >
-          Доп. задание
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('adhd')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'adhd' ? 'text-[#7CC4FA] font-semibold' : ''
-          }`}
-        >
-          СДВГ-зона
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('casino')}
-          className={`whitespace-nowrap shrink-0 cursor-pointer ${
-            activeSection === 'casino' ? 'text-[#E5A454] font-semibold' : ''
-          }`}
-        >
-          Колесо удачи
-        </button>
-        {isSignedIn && (
-          <>
-            <button
-              type="button"
-              onClick={onOpenProfile}
-              className="whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Профиль
-            </button>
-            <button
-              type="button"
-              onClick={onOpenFeedback}
-              className="whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Идея урока
-            </button>
-          </>
-        )}
-      </div>
+      {/* Mobile / Tablet navigation strip (hidden before sign-in) */}
+      {(isSignedIn || isAdmin) && (
+        <div className="flex lg:hidden items-center gap-4 px-6 pb-3 overflow-x-auto text-xs font-medium text-[#9FB0C0]">
+          <button
+            type="button"
+            onClick={() => onNavigate('course')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'course' ? 'text-[#9ED164] font-semibold' : ''
+            }`}
+          >
+            Карта миссий
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('project')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'project' ? 'text-[#9ED164] font-semibold' : ''
+            }`}
+          >
+            Зачёт и проект
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('test')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'test' ? 'text-[#9ED164] font-semibold' : ''
+            }`}
+          >
+            Тестирования
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('bonus')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'bonus' ? 'text-[#9ED164] font-semibold' : ''
+            }`}
+          >
+            Доп. задание
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('adhd')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'adhd' ? 'text-[#7CC4FA] font-semibold' : ''
+            }`}
+          >
+            СДВГ-зона
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('casino')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSection === 'casino' ? 'text-[#E5A454] font-semibold' : ''
+            }`}
+          >
+            Колесо удачи
+          </button>
+          {isSignedIn && (
+            <>
+              <button
+                type="button"
+                onClick={onOpenProfile}
+                className="whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Профиль
+              </button>
+              <button
+                type="button"
+                onClick={onOpenFeedback}
+                className="whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Идея урока
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </header>
   );
 };
