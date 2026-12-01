@@ -145,16 +145,15 @@ export function subscribeStudentAccounts(
   const unsubFirestore = onSnapshot(
     collection(db, 'godot_student_accounts'),
     (snap) => {
-      const local = readLocalAccounts();
-      const merged: Record<string, StudentAccount> = { ...local };
+      const remote: Record<string, StudentAccount> = {};
       snap.docs.forEach((d) => {
         const data = d.data() as StudentAccount;
         if (data?.id) {
-          merged[data.id] = data;
+          remote[data.id] = data;
         }
       });
-      writeLocalAccounts(merged);
-      onUpdate(merged);
+      writeLocalAccounts(remote);
+      onUpdate(remote);
     },
     () => {
       onUpdate(readLocalAccounts());
@@ -209,14 +208,21 @@ export async function loginOrRegisterStudent(params: {
   const accountId = makeStudentAccountId(group, studentName);
   let existing: StudentAccount | null = params.cachedAccounts[accountId] || null;
 
-  // Always verify directly against Firestore to prevent claiming an already-registered student
+  // Always verify directly against Firestore (authoritative source of truth)
   try {
     const snap = await getDoc(doc(db, 'godot_student_accounts', accountId));
     if (snap.exists()) {
       existing = snap.data() as StudentAccount;
+    } else {
+      existing = null;
+      const localMap = readLocalAccounts();
+      if (localMap[accountId]) {
+        delete localMap[accountId];
+        writeLocalAccounts(localMap);
+      }
     }
   } catch {
-    // fallback to cached/local
+    // fallback to cached/local only if Firestore is unreachable
   }
 
   if (existing) {
@@ -344,16 +350,15 @@ export function subscribePasswordResetRequests(
     collection(db, 'godot_password_reset_requests'),
     (snap) => {
       const map = new Map<string, PasswordResetRequest>();
-      for (const l of readLocalResetRequests()) map.set(l.id, l);
       snap.docs.forEach((d) => {
         const data = d.data() as PasswordResetRequest;
         if (data?.id) map.set(data.id, data);
       });
-      const merged = Array.from(map.values()).sort(
+      const remote = Array.from(map.values()).sort(
         (a, b) => b.requestedAtMs - a.requestedAtMs
       );
-      writeLocalResetRequests(merged);
-      onUpdate(merged);
+      writeLocalResetRequests(remote);
+      onUpdate(remote);
     },
     () => {
       onUpdate(readLocalResetRequests());

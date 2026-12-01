@@ -95,6 +95,7 @@ export const StudentLoginPanel: React.FC<StudentLoginPanelProps> = ({
       }
       setPassword('');
       setConfirmPassword('');
+      setLocalResetSentId(null);
       onStudentLoginSuccess(res.session);
     } finally {
       setSubmitting(false);
