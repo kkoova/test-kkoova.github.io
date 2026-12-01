@@ -923,17 +923,53 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                   )}
                 </div>
               </div>
+              {(() => {
+                const returnedItems = studentRecord.labs
+                  .map((val, idx) => {
+                    const sub = studentSubmissionMap.get(`lab_${idx + 1}`);
+                    if (val === null && sub?.status === 'returned') {
+                      return {
+                        idx,
+                        label: `Лаб ${idx + 1}`,
+                        comment: sub.teacherComment,
+                      };
+                    }
+                    return null;
+                  })
+                  .filter(Boolean) as { idx: number; label: string; comment?: string }[];
+
+                if (returnedItems.length === 0) return null;
+                return (
+                  <div className="p-3 rounded-lg border border-[#7D3A42] bg-[#2D181B] text-xs text-[#FFB8BE] space-y-1">
+                    <div className="font-semibold text-white">
+                      Работы на доработке ({returnedItems.map((x) => x.label).join(', ')}):
+                    </div>
+                    {returnedItems.map((item) => (
+                      <div key={item.idx}>
+                        <span className="font-mono">{item.label}:</span>{' '}
+                        {item.comment || 'Требуется доработка'}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
                 {studentRecord.labs.map((val, idx) => {
                   const sub = studentSubmissionMap.get(`lab_${idx + 1}`);
+                  const isReturned = val === null && sub?.status === 'returned';
                   return (
                     <button
                       key={idx}
                       type="button"
                       onClick={() => lockedStudent && selectWorkForSubmit(`lab_${idx + 1}`)}
+                      title={isReturned ? sub?.teacherComment || 'Требуется доработка' : undefined}
                       className={`p-3 rounded-lg border text-center space-y-1 transition-colors ${
                         lockedStudent ? 'cursor-pointer hover:border-[#9ED164]' : ''
-                      } ${gradeBadgeClasses(val)}`}
+                      } ${
+                        isReturned
+                          ? 'bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                          : gradeBadgeClasses(val)
+                      }`}
                     >
                       <div className="text-[11px] font-mono opacity-80">Лаб {idx + 1}</div>
                       <div className="text-base font-bold font-mono tabular-nums">
@@ -942,7 +978,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                       {val === null && sub?.status === 'pending' && (
                         <div className="text-[10px] font-mono text-[#E5A454]">На проверке</div>
                       )}
-                      {val === null && sub?.status === 'returned' && (
+                      {isReturned && (
                         <div className="text-[10px] font-mono text-[#FFB8BE]">Доработать</div>
                       )}
                     </button>

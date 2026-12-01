@@ -718,6 +718,70 @@ export async function reviewLabSubmission(
   }
 }
 
+export async function returnLabWorkByTeacher(params: {
+  group: string;
+  studentName: string;
+  workKey: string;
+  workLabel: string;
+  missionId?: string;
+  teacherComment: string;
+  existingSubmission?: LabSubmission | null;
+}): Promise<LabSubmission> {
+  const now = Date.now();
+  const comment = params.teacherComment.trim() || 'Требуется доработка';
+
+  if (params.existingSubmission) {
+    await reviewLabSubmission(params.existingSubmission.id, {
+      status: 'returned',
+      assignedGrade: null,
+      teacherComment: comment,
+    });
+    return {
+      ...params.existingSubmission,
+      status: 'returned',
+      assignedGrade: null,
+      teacherComment: comment,
+      reviewedAtMs: now,
+    };
+  }
+
+  const group = params.group.trim();
+  const studentName = params.studentName.trim();
+  const id = makeLabSubmissionId(group, studentName, params.workKey);
+  const record: LabSubmission = {
+    id,
+    group,
+    studentName,
+    authors: [studentName],
+    missionId: params.missionId?.trim() || undefined,
+    workKey: params.workKey.trim(),
+    workLabel: params.workLabel.trim(),
+    submissionUrl: '',
+    submittedInMmis: false,
+    note: '',
+    status: 'returned',
+    assignedGrade: null,
+    teacherComment: comment,
+    submittedAtMs: now,
+    reviewedAtMs: now,
+  };
+
+  const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY).filter((x) => x.id !== id);
+  const nextLocal = [record, ...local].sort((a, b) => b.submittedAtMs - a.submittedAtMs);
+  writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, nextLocal);
+  getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
+
+  try {
+    const payload: Record<string, unknown> = { ...record };
+    if (!payload.missionId) delete payload.missionId;
+    await setDoc(doc(db, 'godot_lab_submissions', id), payload);
+  } catch (err) {
+    console.warn('Firestore teacher lab return failed, saved locally:', err);
+  }
+
+  return record;
+}
+
 export async function deleteLabSubmission(id: string): Promise<void> {
   const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY).filter((x) => x.id !== id);
   writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, local);

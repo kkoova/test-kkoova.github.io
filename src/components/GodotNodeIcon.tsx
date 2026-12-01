@@ -89,6 +89,49 @@ export const GodotNodeIcon: React.FC<GodotNodeIconProps> = ({ nodeType, classNam
           <path d="M23 6v10m0 0l-3-3m3 3l3-3" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       );
+    case 'Control':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <circle cx="16" cy="16" r="9" stroke="#8EEF97" strokeWidth="2.4" />
+          <circle cx="16" cy="16" r="3" fill="#8EEF97" />
+        </svg>
+      );
+    case 'AnimatedSprite2D':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <rect x="4" y="7" width="18" height="18" rx="3" stroke={strokeColor} strokeWidth="2" />
+          <path d="M22 10h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H10" stroke={strokeColor} strokeWidth="1.8" strokeLinecap="round" />
+          <polygon points="11,12 18,16 11,20" fill={strokeColor} />
+        </svg>
+      );
+    case 'MeshInstance3D':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <polygon points="16,4 27,10 27,22 16,28 5,22 5,10" stroke="#FC7F7F" strokeWidth="2" strokeLinejoin="round" />
+          <path d="M5 10l11 6 11-6M16 16v12" stroke="#FC7F7F" strokeWidth="2" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'Node3D':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <circle cx="16" cy="16" r="9" stroke="#FC7F7F" strokeWidth="2.4" />
+          <circle cx="16" cy="16" r="2.5" fill="#FC7F7F" />
+        </svg>
+      );
+    case 'Camera3D':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <rect x="4" y="9" width="16" height="14" rx="2.5" stroke="#FC7F7F" strokeWidth="2" />
+          <path d="M20 14l8-4v12l-8-4" stroke="#FC7F7F" strokeWidth="2" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'DirectionalLight3D':
+      return (
+        <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+          <circle cx="16" cy="16" r="5" fill="#FC7F7F" fillOpacity="0.25" stroke="#FC7F7F" strokeWidth="2" />
+          <path d="M16 4v4M16 24v4M4 16h4M24 16h4M7.5 7.5l2.8 2.8M21.7 21.7l2.8 2.8M24.5 7.5l-2.8 2.8M10.3 21.7l-2.8 2.8" stroke="#FC7F7F" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      );
     case 'Node2D':
     default:
       return (

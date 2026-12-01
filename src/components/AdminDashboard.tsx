@@ -32,17 +32,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import { GroupRoster } from '../data/defaultRoster';
-import { Question, QUESTIONS as DEFAULT_QUESTIONS } from '../data/questions';
+import { ALL_DEFAULT_QUESTIONS, Question } from '../data/questions';
 import {
   BonusSubmission,
   deleteBonusSubmission,
   deleteLabSubmission,
+  doesSubmissionIncludeStudent,
   FeedbackEntry,
   getSubmissionAuthors,
   GlobalTimerState,
   LabSubmission,
   LessonData,
   Mission,
+  returnLabWorkByTeacher,
   reviewLabSubmission,
   stopGlobalTimer,
   triggerGlobalTimer,
@@ -178,9 +180,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [gradebookGroupId, setGradebookGroupId] = useState<string>(roster[0]?.id || '');
   const [gradebookSearch, setGradebookSearch] = useState<string>('');
   const [gradebookMsg, setGradebookMsg] = useState<string | null>(null);
-  const [submissionFilter, setSubmissionFilter] = useState<'pending' | 'all'>('pending');
+  const [submissionFilter, setSubmissionFilter] = useState<'pending' | 'returned' | 'all'>('pending');
   const [returningSubId, setReturningSubId] = useState<string | null>(null);
   const [returnComment, setReturnComment] = useState<string>('');
+  const [gradebookReturnModal, setGradebookReturnModal] = useState<{
+    group: string;
+    studentName: string;
+    workKey: string;
+  } | null>(null);
+  const [gradebookReturnComment, setGradebookReturnComment] = useState<string>('');
+  const [gradebookReturning, setGradebookReturning] = useState<boolean>(false);
   const [batchColKey, setBatchColKey] = useState<string>('lab_0');
   const [batchGradeVal, setBatchGradeVal] = useState<string>('5');
 
@@ -594,6 +603,56 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   };
 
+  const getWorkLabelByKey = (workKey: string): string => {
+    if (workKey.startsWith('lab_')) {
+      return `Лабораторная №${workKey.replace('lab_', '')}`;
+    }
+    if (workKey === 'project_defense') return 'Предзащита проекта';
+    return workKey;
+  };
+
+  const getStudentWorkSubmission = (
+    groupName: string,
+    studentName: string,
+    workKey: string
+  ): LabSubmission | null => {
+    return (
+      labSubmissions.find(
+        (s) =>
+          s.workKey === workKey &&
+          doesSubmissionIncludeStudent(s, groupName, studentName)
+      ) || null
+    );
+  };
+
+  const clearGradebookWorkForAuthors = async (
+    authors: string[],
+    groupName: string,
+    workKey: string,
+    msg?: string
+  ) => {
+    const labsTotal = Math.max(1, gradebook.labsCount || 6);
+    const nextRecords = { ...gradebook.records };
+    for (const authorName of authors) {
+      const key = makeGradebookKey(groupName, authorName);
+      const current = normalizeStudentRecord(nextRecords[key], labsTotal);
+      let updated = current;
+      if (workKey.startsWith('lab_')) {
+        const idx = Number(workKey.replace('lab_', '')) - 1;
+        if (idx >= 0 && idx < current.labs.length) {
+          const nextLabs = [...current.labs];
+          nextLabs[idx] = null;
+          updated = { ...current, labs: nextLabs };
+        }
+      } else if (workKey === 'project_defense') {
+        updated = { ...current, projectDefense: null };
+      }
+      nextRecords[key] = updated;
+    }
+
+    await persistGradebook({ ...gradebook, records: nextRecords }, msg);
+  };
+
   const handleGradeLabSubmission = async (sub: LabSubmission, grade: GradeValue) => {
     const authors = getSubmissionAuthors(sub);
     await reviewLabSubmission(sub.id, {
@@ -625,6 +684,102 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       { ...gradebook, records: nextRecords },
       `${authors.join(' + ')} (${sub.workLabel}): выставлена оценка «${formatGradeValue(grade)}» и занесена в ведомость.`
     );
+  };
+
+  const handleReturnLabSubmission = async (sub: LabSubmission, comment: string) => {
+    const authors = getSubmissionAuthors(sub);
+    const trimmedComment = comment.trim() || 'Требуется доработка';
+    await reviewLabSubmission(sub.id, {
+      status: 'returned',
+      assignedGrade: null,
+      teacherComment: trimmedComment,
+    });
+    await clearGradebookWorkForAuthors(
+      authors,
+      sub.group,
+      sub.workKey,
+      `${authors.join(' + ')} (${sub.workLabel}): отправлено на доработку.`
+    );
+  };
+
+  const openGradebookReturnModal = (
+    group: string,
+    studentName: string,
+    workKey = 'lab_1'
+  ) => {
+    const existing = getStudentWorkSubmission(group, studentName, workKey);
+    setGradebookReturnModal({ group, studentName, workKey });
+    setGradebookReturnComment(existing?.teacherComment || '');
+  };
+
+  const handleSubmitGradebookReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!gradebookReturnModal) return;
+    const { group, studentName, workKey } = gradebookReturnModal;
+    const trimmedComment = gradebookReturnComment.trim() || 'Требуется доработка';
+    const existingSub = getStudentWorkSubmission(group, studentName, workKey);
+    const workLabel = getWorkLabelByKey(workKey);
+    const missionIdx = workKey.startsWith('lab_') ? Number(workKey.replace('lab_', '')) - 1 : -1;
+    const missionId =
+      missionIdx >= 0 && missions[missionIdx]
+        ? missions[missionIdx].id
+        : workKey === 'project_defense'
+          ? 'm10_custom'
+          : undefined;
+
+    setGradebookReturning(true);
+    try {
+      await returnLabWorkByTeacher({
+        group,
+        studentName,
+        workKey,
+        workLabel,
+        missionId,
+        teacherComment: trimmedComment,
+        existingSubmission: existingSub,
+      });
+      const affectedAuthors = existingSub ? getSubmissionAuthors(existingSub) : [studentName];
+      await clearGradebookWorkForAuthors(
+        affectedAuthors,
+        group,
+        workKey,
+        `${affectedAuthors.join(' + ')} (${workLabel}): отправлено на доработку.`
+      );
+      setGradebookReturnModal(null);
+      setGradebookReturnComment('');
+    } finally {
+      setGradebookReturning(false);
+    }
+  };
+
+  const handleClearReturnedStatus = async () => {
+    if (!gradebookReturnModal) return;
+    const { group, studentName, workKey } = gradebookReturnModal;
+    const existingSub = getStudentWorkSubmission(group, studentName, workKey);
+    if (!existingSub) {
+      setGradebookReturnModal(null);
+      return;
+    }
+    setGradebookReturning(true);
+    try {
+      if (!existingSub.submissionUrl) {
+        await deleteLabSubmission(existingSub.id);
+      } else {
+        await reviewLabSubmission(existingSub.id, {
+          status: 'pending',
+          assignedGrade: null,
+          teacherComment: '',
+        });
+      }
+      setGradebookMsg(
+        `${studentName} (${getWorkLabelByKey(workKey)}): статус доработки снят.`
+      );
+      window.setTimeout(() => setGradebookMsg(null), 3500);
+      setGradebookReturnModal(null);
+      setGradebookReturnComment('');
+    } finally {
+      setGradebookReturning(false);
+    }
   };
 
   const mmisColumnOptions = useMemo(() => {
@@ -735,9 +890,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [labSubmissions]
   );
 
+  const returnedLabCount = useMemo(
+    () => labSubmissions.filter((s) => s.status === 'returned').length,
+    [labSubmissions]
+  );
+
   const visibleLabSubmissions = useMemo(() => {
     return labSubmissions.filter((s) => {
       if (submissionFilter === 'pending' && s.status !== 'pending') return false;
+      if (submissionFilter === 'returned' && s.status !== 'returned') return false;
       return true;
     });
   }, [labSubmissions, submissionFilter]);
@@ -1867,11 +2028,16 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
             <div className="rounded-xl border border-[#2E4235] bg-[#151D19] overflow-hidden">
               <div className="p-5 border-b border-[#24322B] flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2 text-xs font-mono text-[#9ED164] mb-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[#9ED164] mb-1">
                     <span>Очередь сдачи работ из методичек</span>
                     {pendingLabCount > 0 && (
                       <span className="px-2 py-0.5 rounded bg-[#E5A454] text-[#1A1308] text-[10px] font-bold tabular-nums">
                         На проверке: {pendingLabCount}
+                      </span>
+                    )}
+                    {returnedLabCount > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[#FFB8BE] text-[10px] font-bold tabular-nums">
+                        На доработке: {returnedLabCount}
                       </span>
                     )}
                   </div>
@@ -1897,6 +2063,17 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                   </button>
                   <button
                     type="button"
+                    onClick={() => setSubmissionFilter('returned')}
+                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                      submissionFilter === 'returned'
+                        ? 'bg-[#3B2125] text-[#FFB8BE]'
+                        : 'text-[#8EA0B0] hover:text-white'
+                    }`}
+                  >
+                    На доработке ({returnedLabCount})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setSubmissionFilter('all')}
                     className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
                       submissionFilter === 'all'
@@ -1914,7 +2091,9 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                   <div className="p-6 text-center text-xs text-[#8EA0B0]">
                     {submissionFilter === 'pending'
                       ? 'Непроверенных работ сейчас нет.'
-                      : 'Студенты ещё не отправляли работы через портал.'}
+                      : submissionFilter === 'returned'
+                        ? 'Работ, отправленных на доработку, сейчас нет.'
+                        : 'Студенты ещё не отправляли работы через портал.'}
                   </div>
                 ) : (
                   visibleLabSubmissions.map((sub) => {
@@ -2006,17 +2185,22 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                             type="text"
                             value={returnComment}
                             onChange={(e) => setReturnComment(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleReturnLabSubmission(sub, returnComment).then(() => {
+                                  setReturningSubId(null);
+                                  setReturnComment('');
+                                });
+                              }
+                            }}
                             placeholder="Что исправить..."
                             className="flex-1 bg-[#0F141A] border border-[#344656] rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-[#E06C75]"
                           />
                           <button
                             type="button"
                             onClick={async () => {
-                              await reviewLabSubmission(sub.id, {
-                                status: 'returned',
-                                assignedGrade: null,
-                                teacherComment: returnComment.trim() || 'Требуется доработка',
-                              });
+                              await handleReturnLabSubmission(sub, returnComment);
                               setReturningSubId(null);
                               setReturnComment('');
                             }}
@@ -2310,35 +2494,114 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                           return (
                             <tr key={studentName} className="hover:bg-[#1A2430]">
                               <td className="py-2.5 px-4 font-semibold text-white">
-                                {studentName}
-                              </td>
-
-                              {rec.labs.map((labVal, idx) => (
-                                <td key={idx} className="py-2.5 px-1 text-center">
-                                  <select
-                                    value={encodeGradeSelect(labVal)}
-                                    onChange={(e) =>
-                                      updateStudentGradeField(
+                                <div className="flex items-center justify-between gap-2">
+                                  <span>{studentName}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openGradebookReturnModal(
                                         activeGradebookGroup.name,
                                         studentName,
-                                        (prev) => {
-                                          const nextLabs = [...prev.labs];
-                                          nextLabs[idx] = parseGradeSelect(e.target.value);
-                                          return { ...prev, labs: nextLabs };
-                                        }
+                                        'lab_1'
                                       )
                                     }
-                                    className={gradeCellSelectClass(labVal)}
+                                    title="Отправить лабораторную на доработку"
+                                    className="p-1 rounded border border-[#2A3744] text-[#7C8D9C] hover:border-[#7D3A42] hover:text-[#FFB8BE] transition-colors cursor-pointer shrink-0"
                                   >
-                                    <option value="">—</option>
-                                    <option value="5">5</option>
-                                    <option value="4">4</option>
-                                    <option value="3">3</option>
-                                    <option value="2">2</option>
-                                    <option value="pass">Зч</option>
-                                  </select>
-                                </td>
-                              ))}
+                                    <RotateCcw className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </td>
+
+                              {rec.labs.map((labVal, idx) => {
+                                const workKey = `lab_${idx + 1}`;
+                                const sub = getStudentWorkSubmission(
+                                  activeGradebookGroup.name,
+                                  studentName,
+                                  workKey
+                                );
+                                const isReturned = labVal === null && sub?.status === 'returned';
+                                const isPending = labVal === null && sub?.status === 'pending';
+
+                                return (
+                                  <td key={idx} className="py-2.5 px-1 text-center align-top">
+                                    <div className="flex flex-col items-center">
+                                      <select
+                                        value={encodeGradeSelect(labVal)}
+                                        onChange={async (e) => {
+                                          const raw = e.target.value;
+                                          if (raw === 'return') {
+                                            openGradebookReturnModal(
+                                              activeGradebookGroup.name,
+                                              studentName,
+                                              workKey
+                                            );
+                                            return;
+                                          }
+                                          const parsed = parseGradeSelect(raw);
+                                          await updateStudentGradeField(
+                                            activeGradebookGroup.name,
+                                            studentName,
+                                            (prev) => {
+                                              const nextLabs = [...prev.labs];
+                                              nextLabs[idx] = parsed;
+                                              return { ...prev, labs: nextLabs };
+                                            }
+                                          );
+                                          if (
+                                            parsed !== null &&
+                                            sub &&
+                                            (sub.status === 'returned' || sub.status === 'pending')
+                                          ) {
+                                            await reviewLabSubmission(sub.id, {
+                                              status: 'graded',
+                                              assignedGrade: parsed,
+                                              teacherComment: '',
+                                            });
+                                          }
+                                        }}
+                                        className={
+                                          isReturned
+                                            ? 'rounded border px-1.5 py-1 text-xs font-mono text-center focus:outline-none focus:border-[#E06C75] cursor-pointer bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                            : gradeCellSelectClass(labVal)
+                                        }
+                                      >
+                                        <option value="">—</option>
+                                        <option value="5">5</option>
+                                        <option value="4">4</option>
+                                        <option value="3">3</option>
+                                        <option value="2">2</option>
+                                        <option value="pass">Зч</option>
+                                        <option value="return">На доработку...</option>
+                                      </select>
+                                      {isReturned && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openGradebookReturnModal(
+                                              activeGradebookGroup.name,
+                                              studentName,
+                                              workKey
+                                            )
+                                          }
+                                          title={sub?.teacherComment || 'На доработке'}
+                                          className="mt-1 px-1.5 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[10px] font-mono text-[#FFB8BE] hover:border-[#E06C75] cursor-pointer"
+                                        >
+                                          Дораб.
+                                        </button>
+                                      )}
+                                      {isPending && (
+                                        <div
+                                          title={sub?.submissionUrl || 'Отправлено на проверку'}
+                                          className="mt-1 text-[10px] font-mono text-[#E5A454]"
+                                        >
+                                          Сдано
+                                        </div>
+                                      )}
+                                    </div>
+                                  </td>
+                                );
+                              })}
 
                               <td className="py-2.5 px-2 text-center">
                                 <select
@@ -2430,28 +2693,95 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                                 )}
                               </td>
 
-                              <td className="py-2.5 px-2 text-center">
-                                <select
-                                  value={encodeGradeSelect(rec.projectDefense)}
-                                  onChange={(e) =>
-                                    updateStudentGradeField(
-                                      activeGradebookGroup.name,
-                                      studentName,
-                                      (prev) => ({
-                                        ...prev,
-                                        projectDefense: parseGradeSelect(e.target.value),
-                                      })
-                                    )
-                                  }
-                                  className={gradeCellSelectClass(rec.projectDefense)}
-                                >
-                                  <option value="">—</option>
-                                  <option value="5">5</option>
-                                  <option value="4">4</option>
-                                  <option value="3">3</option>
-                                  <option value="2">2</option>
-                                  <option value="pass">Зч</option>
-                                </select>
+                              <td className="py-2.5 px-2 text-center align-top">
+                                {(() => {
+                                  const defSub = getStudentWorkSubmission(
+                                    activeGradebookGroup.name,
+                                    studentName,
+                                    'project_defense'
+                                  );
+                                  const defReturned =
+                                    rec.projectDefense === null && defSub?.status === 'returned';
+                                  const defPending =
+                                    rec.projectDefense === null && defSub?.status === 'pending';
+
+                                  return (
+                                    <div className="flex flex-col items-center">
+                                      <select
+                                        value={encodeGradeSelect(rec.projectDefense)}
+                                        onChange={async (e) => {
+                                          const raw = e.target.value;
+                                          if (raw === 'return') {
+                                            openGradebookReturnModal(
+                                              activeGradebookGroup.name,
+                                              studentName,
+                                              'project_defense'
+                                            );
+                                            return;
+                                          }
+                                          const parsed = parseGradeSelect(raw);
+                                          await updateStudentGradeField(
+                                            activeGradebookGroup.name,
+                                            studentName,
+                                            (prev) => ({
+                                              ...prev,
+                                              projectDefense: parsed,
+                                            })
+                                          );
+                                          if (
+                                            parsed !== null &&
+                                            defSub &&
+                                            (defSub.status === 'returned' ||
+                                              defSub.status === 'pending')
+                                          ) {
+                                            await reviewLabSubmission(defSub.id, {
+                                              status: 'graded',
+                                              assignedGrade: parsed,
+                                              teacherComment: '',
+                                            });
+                                          }
+                                        }}
+                                        className={
+                                          defReturned
+                                            ? 'rounded border px-1.5 py-1 text-xs font-mono text-center focus:outline-none focus:border-[#E06C75] cursor-pointer bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                            : gradeCellSelectClass(rec.projectDefense)
+                                        }
+                                      >
+                                        <option value="">—</option>
+                                        <option value="5">5</option>
+                                        <option value="4">4</option>
+                                        <option value="3">3</option>
+                                        <option value="2">2</option>
+                                        <option value="pass">Зч</option>
+                                        <option value="return">На доработку...</option>
+                                      </select>
+                                      {defReturned && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openGradebookReturnModal(
+                                              activeGradebookGroup.name,
+                                              studentName,
+                                              'project_defense'
+                                            )
+                                          }
+                                          title={defSub?.teacherComment || 'На доработке'}
+                                          className="mt-1 px-1.5 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[10px] font-mono text-[#FFB8BE] hover:border-[#E06C75] cursor-pointer"
+                                        >
+                                          Дораб.
+                                        </button>
+                                      )}
+                                      {defPending && (
+                                        <div
+                                          title={defSub?.submissionUrl || 'Отправлено на проверку'}
+                                          className="mt-1 text-[10px] font-mono text-[#E5A454]"
+                                        >
+                                          Сдано
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                               </td>
 
                               <td className="py-2.5 px-4">
@@ -3033,8 +3363,8 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                     onClick={async () => {
                       setConfirmResetQ(false);
                       await persistQuestions(
-                        DEFAULT_QUESTIONS,
-                        'Восстановлены 27 стандартных вопросов.'
+                        ALL_DEFAULT_QUESTIONS,
+                        'Восстановлены стандартные вопросы (27 базовых + 50 итогового теста).'
                       );
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#E06C75] text-[#1A0D0F] text-xs font-semibold cursor-pointer"
@@ -3501,6 +3831,175 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                 )}
               </div>
             </div>
+          </div>
+        );
+      })()}
+
+      {/* Gradebook Return-for-Revision Modal */}
+      {gradebookReturnModal && (() => {
+        const labsTotal = Math.max(1, gradebook.labsCount || 6);
+        const workOpts = [
+          ...Array.from({ length: labsTotal }, (_, i) => ({
+            key: `lab_${i + 1}`,
+            label: `Лабораторная №${i + 1}`,
+          })),
+          { key: 'project_defense', label: 'Предзащита проекта' },
+        ];
+        const currentExistingSub = getStudentWorkSubmission(
+          gradebookReturnModal.group,
+          gradebookReturnModal.studentName,
+          gradebookReturnModal.workKey
+        );
+        const quickPresets = [
+          'Не запускается проект',
+          'Выполнены не все этапы',
+          'Нет ссылки / не открывается',
+          'Доработать код по методичке',
+        ];
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => !gradebookReturning && setGradebookReturnModal(null)}
+          >
+            <form
+              onSubmit={handleSubmitGradebookReturn}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg rounded-xl border border-[#7D3A42] bg-[#161E27] shadow-2xl overflow-hidden"
+            >
+              <div className="p-5 border-b border-[#24303C] bg-[#1D1316] flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-mono text-[#FFB8BE] mb-1">
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Отправка работы на доработку</span>
+                  </div>
+                  <h2 className="text-base font-bold text-white">
+                    {gradebookReturnModal.studentName} · {gradebookReturnModal.group}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGradebookReturnModal(null)}
+                  className="p-1.5 rounded-md border border-[#344656] text-[#8EA0B0] hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div>
+                  <label className="block font-mono text-[#8EA0B0] mb-1.5">
+                    Работа из курса
+                  </label>
+                  <select
+                    value={gradebookReturnModal.workKey}
+                    onChange={(e) => {
+                      const nextKey = e.target.value;
+                      const nextSub = getStudentWorkSubmission(
+                        gradebookReturnModal.group,
+                        gradebookReturnModal.studentName,
+                        nextKey
+                      );
+                      setGradebookReturnModal({
+                        ...gradebookReturnModal,
+                        workKey: nextKey,
+                      });
+                      setGradebookReturnComment(nextSub?.teacherComment || '');
+                    }}
+                    className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#E06C75]"
+                  >
+                    {workOpts.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {currentExistingSub?.submissionUrl && (
+                  <div className="p-2.5 rounded border border-[#24303C] bg-[#11171D] space-y-1">
+                    <div className="text-[11px] font-mono text-[#8EA0B0]">
+                      Отправленная ссылка ({getSubmissionAuthors(currentExistingSub).join(' + ')}):
+                    </div>
+                    <a
+                      href={currentExistingSub.submissionUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#7CC4FA] font-mono break-all hover:underline"
+                    >
+                      {currentExistingSub.submissionUrl}
+                    </a>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <div className="font-mono text-[#8EA0B0]">Быстрые замечания:</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {quickPresets.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setGradebookReturnComment(preset)}
+                        className="px-2.5 py-1 rounded border border-[#344656] bg-[#11171D] text-[11px] text-[#D7E0E8] hover:border-[#E06C75] hover:text-white cursor-pointer"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-mono text-[#8EA0B0] mb-1.5">
+                    Что нужно исправить (увидит студент)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={gradebookReturnComment}
+                    onChange={(e) => setGradebookReturnComment(e.target.value)}
+                    placeholder="Например: добавьте проверку столкновений и перезалейте сцену..."
+                    className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#E06C75]"
+                  />
+                </div>
+
+                <div className="text-[11px] text-[#9FB0C0]">
+                  Если в ведомости за эту работу уже стояла оценка, она будет снята до повторной сдачи.
+                </div>
+              </div>
+
+              <div className="px-5 py-4 border-t border-[#24303C] bg-[#11171D] flex flex-wrap items-center justify-between gap-2">
+                {currentExistingSub?.status === 'returned' ? (
+                  <button
+                    type="button"
+                    disabled={gradebookReturning}
+                    onClick={() => void handleClearReturnedStatus()}
+                    className="px-3 py-2 rounded-md border border-[#344656] text-xs text-[#9FB0C0] hover:text-white cursor-pointer disabled:opacity-40"
+                  >
+                    Снять статус доработки
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={gradebookReturning}
+                    onClick={() => setGradebookReturnModal(null)}
+                    className="px-3.5 py-2 rounded-md border border-[#344656] text-xs text-[#9FB0C0] hover:text-white cursor-pointer"
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={gradebookReturning}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#E06C75] text-[#1A0D0F] text-xs font-bold hover:bg-[#EB8A92] cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{gradebookReturning ? 'Сохранение...' : 'Отправить на доработку'}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
           </div>
         );
       })()}

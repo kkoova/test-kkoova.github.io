@@ -11,7 +11,13 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { DEFAULT_ROSTER, GroupRoster } from '../data/defaultRoster';
-import { Question, QUESTIONS, TestGradeResult } from '../data/questions';
+import {
+  ALL_DEFAULT_QUESTIONS,
+  FINAL_EXAM_QUESTIONS,
+  Question,
+  QUESTIONS,
+  TestGradeResult,
+} from '../data/questions';
 
 export type ViolationType =
   | 'visibility_hidden'
@@ -137,8 +143,8 @@ export const DEFAULT_GRADEBOOK: GradebookConfig = {
   semesterLabel: 'Зимний семестр (1 семестр)',
   labsCount: 6,
   attendanceThreshold: 75,
-  midtermTestId: '',
-  finalTestId: '',
+  midtermTestId: 'godot-core-1',
+  finalTestId: 'godot-final-1',
   records: {},
 };
 
@@ -160,6 +166,8 @@ const LOCAL_TESTS_KEY = 'godot_test_local_configs_v1';
 const LOCAL_PROJECT_GUIDE_KEY = 'godot_project_guide_v1';
 const LOCAL_QUESTIONS_KEY = 'godot_test_local_questions_v1';
 const LOCAL_GRADEBOOK_KEY = 'godot_gradebook_v1';
+const LOCAL_FINAL_QUESTIONS_SEEDED_KEY = 'godot_final_questions_seeded_v1';
+const LOCAL_FINAL_TEST_SEEDED_KEY = 'godot_final_test_seeded_v1';
 const CHANNEL_NAME = 'godot_test_telemetry_v1';
 
 export const DEFAULT_TESTS: TestDefinition[] = [
@@ -169,7 +177,18 @@ export const DEFAULT_TESTS: TestDefinition[] = [
     description:
       '27 практических заданий по иерархии узлов, GDScript, физике 2D, сигналам и интерфейсу.',
     durationMinutes: 25,
-    questionIds: [],
+    questionIds: QUESTIONS.map((q) => q.id),
+    isUnlocked: false,
+    defaultScheduledAt: '',
+    groupSchedules: {},
+  },
+  {
+    id: 'godot-final-1',
+    title: 'Итоговый тест: Godot Engine 4 (50 вопросов)',
+    description:
+      '50 заданий по темам курса: интерфейс (UI), персонаж и карта, инвентарь и ресурсы, мобильные сохранения, сетевая игра и основы 3D.',
+    durationMinutes: 45,
+    questionIds: FINAL_EXAM_QUESTIONS.map((q) => q.id),
     isUnlocked: false,
     defaultScheduledAt: '',
     groupSchedules: {},
@@ -267,12 +286,43 @@ function writeLocalRoster(groups: GroupRoster[]) {
   }
 }
 
+function mergeDefaultTestConfigs(
+  stored: TestDefinition[],
+  alreadySeeded: boolean
+): TestDefinition[] {
+  const coreIds = QUESTIONS.map((q) => q.id);
+  const finalIds = FINAL_EXAM_QUESTIONS.map((q) => q.id);
+
+  const normalized = stored.map((t) => {
+    if (t.id === 'godot-core-1' && (!t.questionIds || t.questionIds.length === 0)) {
+      return { ...t, questionIds: coreIds };
+    }
+    if (t.id === 'godot-final-1' && (!t.questionIds || t.questionIds.length === 0)) {
+      return { ...t, questionIds: finalIds };
+    }
+    return t;
+  });
+
+  if (!alreadySeeded && !normalized.some((t) => t.id === 'godot-final-1')) {
+    normalized.push(DEFAULT_TESTS[1]);
+  }
+  return normalized;
+}
+
 export function readLocalTestConfigs(): TestDefinition[] {
   try {
     const raw = localStorage.getItem(LOCAL_TESTS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const seeded = localStorage.getItem(LOCAL_FINAL_TEST_SEEDED_KEY) === '1';
+        const merged = mergeDefaultTestConfigs(parsed as TestDefinition[], seeded);
+        if (!seeded) {
+          localStorage.setItem(LOCAL_TESTS_KEY, JSON.stringify(merged));
+          localStorage.setItem(LOCAL_FINAL_TEST_SEEDED_KEY, '1');
+        }
+        return merged;
+      }
     }
   } catch {
     // fallback
@@ -283,6 +333,7 @@ export function readLocalTestConfigs(): TestDefinition[] {
 function writeLocalTestConfigs(tests: TestDefinition[]) {
   try {
     localStorage.setItem(LOCAL_TESTS_KEY, JSON.stringify(tests));
+    localStorage.setItem(LOCAL_FINAL_TEST_SEEDED_KEY, '1');
     getChannel()?.postMessage({ kind: 'tests_update', tests });
   } catch {
     // ignore
@@ -648,6 +699,7 @@ export async function saveTestConfigs(tests: TestDefinition[]): Promise<void> {
   try {
     await setDoc(doc(db, 'godot_test_config', 'tests'), {
       tests,
+      finalTestSeeded: true,
       updatedAtMs: Date.now(),
     });
   } catch (err) {
@@ -667,8 +719,10 @@ export function subscribeTestConfigs(
       if (snap.exists()) {
         const data = snap.data();
         if (Array.isArray(data?.tests) && data.tests.length > 0) {
-          writeLocalTestConfigs(data.tests);
-          onUpdate(data.tests);
+          const seeded = Boolean(data?.finalTestSeeded);
+          const merged = mergeDefaultTestConfigs(data.tests as TestDefinition[], seeded);
+          writeLocalTestConfigs(merged);
+          onUpdate(merged);
         }
       }
     },
@@ -782,22 +836,42 @@ export function subscribeProjectGuide(
   };
 }
 
+function mergeFinalQuestionsOnce(
+  stored: Question[],
+  alreadySeeded: boolean
+): Question[] {
+  const hasAnyFinal = stored.some((q) => q.id >= 101 && q.id <= 150);
+  if (alreadySeeded || hasAnyFinal) return stored;
+  const existingIds = new Set(stored.map((q) => q.id));
+  const additions = FINAL_EXAM_QUESTIONS.filter((q) => !existingIds.has(q.id));
+  return additions.length > 0 ? [...stored, ...additions] : stored;
+}
+
 export function readLocalQuestions(): Question[] {
   try {
     const raw = localStorage.getItem(LOCAL_QUESTIONS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as Question[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const seeded = localStorage.getItem(LOCAL_FINAL_QUESTIONS_SEEDED_KEY) === '1';
+        const merged = mergeFinalQuestionsOnce(parsed as Question[], seeded);
+        if (!seeded) {
+          localStorage.setItem(LOCAL_QUESTIONS_KEY, JSON.stringify(merged));
+          localStorage.setItem(LOCAL_FINAL_QUESTIONS_SEEDED_KEY, '1');
+        }
+        return merged;
+      }
     }
   } catch {
     // fallback
   }
-  return QUESTIONS;
+  return ALL_DEFAULT_QUESTIONS;
 }
 
 function writeLocalQuestions(questions: Question[]) {
   try {
     localStorage.setItem(LOCAL_QUESTIONS_KEY, JSON.stringify(questions));
+    localStorage.setItem(LOCAL_FINAL_QUESTIONS_SEEDED_KEY, '1');
     getChannel()?.postMessage({ kind: 'questions_update', questions });
   } catch {
     // ignore
@@ -810,6 +884,7 @@ export async function saveQuestions(questions: Question[]): Promise<void> {
     await setDoc(doc(db, 'godot_test_config', 'questions'), {
       questionsJson: JSON.stringify(questions),
       count: questions.length,
+      finalExamSeeded: true,
       updatedAtMs: Date.now(),
     });
   } catch (err) {
@@ -832,8 +907,10 @@ export function subscribeQuestions(
           try {
             const parsed = JSON.parse(data.questionsJson);
             if (Array.isArray(parsed) && parsed.length > 0) {
-              writeLocalQuestions(parsed);
-              onUpdate(parsed);
+              const seeded = Boolean(data?.finalExamSeeded);
+              const merged = mergeFinalQuestionsOnce(parsed as Question[], seeded);
+              writeLocalQuestions(merged);
+              onUpdate(merged);
             }
           } catch {
             // ignore malformed JSON
@@ -1169,6 +1246,8 @@ export function readLocalGradebook(): GradebookConfig {
         return {
           ...DEFAULT_GRADEBOOK,
           ...parsed,
+          midtermTestId: parsed.midtermTestId || DEFAULT_GRADEBOOK.midtermTestId,
+          finalTestId: parsed.finalTestId || DEFAULT_GRADEBOOK.finalTestId,
           records: parsed.records || {},
         };
       }
@@ -1217,6 +1296,8 @@ export function subscribeGradebook(
             const merged: GradebookConfig = {
               ...DEFAULT_GRADEBOOK,
               ...parsed,
+              midtermTestId: parsed.midtermTestId || DEFAULT_GRADEBOOK.midtermTestId,
+              finalTestId: parsed.finalTestId || DEFAULT_GRADEBOOK.finalTestId,
               records: parsed.records || {},
             };
             writeLocalGradebook(merged);

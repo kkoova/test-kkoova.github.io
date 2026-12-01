@@ -165,9 +165,12 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
     const checkedSteps = stepsProgress[mission.id]?.length || 0;
     const totalSteps = mission.steps.length;
     const allStepsDone = totalSteps > 0 && checkedSteps >= totalSteps;
+    const isReturned =
+      submission?.status === 'returned' && (grade === null || grade === undefined);
     const isSubmitted = Boolean(submission && submission.status !== 'returned');
     const isCompleted =
-      (grade !== null && grade !== undefined) || isSubmitted || allStepsDone;
+      !isReturned &&
+      ((grade !== null && grade !== undefined) || isSubmitted || allStepsDone);
 
     return {
       expectedWorkKey,
@@ -176,6 +179,7 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
       checkedSteps,
       totalSteps,
       allStepsDone,
+      isReturned,
       isSubmitted,
       isCompleted,
     };
@@ -279,9 +283,11 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                 key={mission.id}
                 onClick={() => openMissionModal(mission)}
                 className={`group rounded-xl border bg-[#161E27] overflow-hidden flex flex-col transition-colors cursor-pointer ${
-                  st.isCompleted
-                    ? 'border-[#4E7A45] hover:border-[#9ED164]'
-                    : 'border-[#2A3744] hover:border-[#62854B]'
+                  st.isReturned
+                    ? 'border-[#7D3A42] hover:border-[#E06C75]'
+                    : st.isCompleted
+                      ? 'border-[#4E7A45] hover:border-[#9ED164]'
+                      : 'border-[#2A3744] hover:border-[#62854B]'
                 }`}
               >
                 <div className="relative h-44 bg-[#0B0F14] border-b border-[#24303C] overflow-hidden">
@@ -325,20 +331,31 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                 </div>
 
                 <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                  <div>
-                    <h2 className="text-base font-bold text-[#F1F6FA] mb-1.5 group-hover:text-[#CBEF9C] transition-colors">
+                  <div className="space-y-2">
+                    <h2 className="text-base font-bold text-[#F1F6FA] group-hover:text-[#CBEF9C] transition-colors">
                       {mission.title}
                     </h2>
                     <p className="text-xs text-[#9FB0C0] leading-relaxed line-clamp-2">
                       {mission.subtitle}
                     </p>
+                    {st.isReturned && st.submission?.teacherComment && (
+                      <div className="px-2.5 py-1.5 rounded border border-[#7D3A42] bg-[#2D181B] text-[11px] text-[#FFB8BE] line-clamp-2">
+                        Замечание: {st.submission.teacherComment}
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-3 border-t border-[#222D38] flex items-center justify-between text-xs">
-                    <span className="font-mono text-[#8EA0B0] tabular-nums">
-                      {st.isCompleted
-                        ? 'Статус: Выполнено'
-                        : `Этапы: ${st.checkedSteps}/${st.totalSteps}`}
+                    <span
+                      className={`font-mono tabular-nums ${
+                        st.isReturned ? 'text-[#FFB8BE]' : 'text-[#8EA0B0]'
+                      }`}
+                    >
+                      {st.isReturned
+                        ? 'Статус: На доработке'
+                        : st.isCompleted
+                          ? 'Статус: Выполнено'
+                          : `Этапы: ${st.checkedSteps}/${st.totalSteps}`}
                     </span>
                     <span className="inline-flex items-center gap-1.5 font-medium text-[#9ED164]">
                       <Play className="w-3.5 h-3.5" />
@@ -412,9 +429,11 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                   className={`absolute -translate-x-1/2 -translate-y-1/2 w-32 p-3 rounded-xl border text-center transition-colors cursor-pointer ${
                     isHovered
                       ? 'bg-[#213124] border-[#9ED164] z-20'
-                      : st.isCompleted
-                        ? 'bg-[#16231A] border-[#4A7039] z-10'
-                        : 'bg-[#161E27] border-[#2A3744] hover:border-[#62854B] z-10'
+                      : st.isReturned
+                        ? 'bg-[#28161A] border-[#7D3A42] hover:border-[#E06C75] z-10'
+                        : st.isCompleted
+                          ? 'bg-[#16231A] border-[#4A7039] z-10'
+                          : 'bg-[#161E27] border-[#2A3744] hover:border-[#62854B] z-10'
                   }`}
                 >
                   <div className="flex items-center justify-center gap-1.5 font-mono text-base font-bold text-[#F1F6FA] tabular-nums">
@@ -426,6 +445,8 @@ export const CoursePortalView: React.FC<CoursePortalViewProps> = ({
                     <div className="mt-0.5 text-[10px] font-mono text-[#9ED164]">
                       Оценка: {formatGradeValue(st.grade)}
                     </div>
+                  ) : st.isReturned ? (
+                    <div className="mt-0.5 text-[10px] font-mono text-[#FFB8BE]">Доработка</div>
                   ) : st.isSubmitted ? (
                     <div className="mt-0.5 text-[10px] font-mono text-[#CBEF9C]">Сдано</div>
                   ) : null}

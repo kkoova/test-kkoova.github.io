@@ -25,9 +25,15 @@ const NODE_TYPES: NodeOption['nodeType'][] = [
   'CharacterBody2D',
   'Area2D',
   'Sprite2D',
+  'AnimatedSprite2D',
   'CollisionShape2D',
   'RigidBody2D',
   'Node2D',
+  'Control',
+  'Node3D',
+  'MeshInstance3D',
+  'Camera3D',
+  'DirectionalLight3D',
 ];
 
 const OPTION_KEYS = ['A', 'B', 'C', 'D', 'E', 'F'];
