@@ -208,10 +208,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     <Award className="w-4 h-4 text-[#9ED164] shrink-0" />
                     <div className="min-w-0">
                       <div className="font-semibold text-white truncate">
-                        {t.studentName} · {t.group}
+                        {t.testTitle || `${t.studentName} · ${t.group}`}
                       </div>
                       <div className="text-[#8EA0B0] font-mono tabular-nums">
-                        {t.gradeLabel} · Нарушений: {t.violationsCount}
+                        {t.studentName} · {t.gradeLabel} · Нарушений: {t.violationsCount}
                       </div>
                     </div>
                   </div>

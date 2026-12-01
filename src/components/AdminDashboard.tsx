@@ -36,7 +36,9 @@ import { ALL_DEFAULT_QUESTIONS, Question } from '../data/questions';
 import {
   BonusSubmission,
   deleteBonusSubmission,
+  deleteFeedback,
   deleteLabSubmission,
+  deleteWheelSpin,
   doesSubmissionIncludeStudent,
   FeedbackEntry,
   getSubmissionAuthors,
@@ -89,6 +91,7 @@ interface AdminDashboardProps {
   sessions: StudentSession[];
   violations: ViolationEvent[];
   syncStatus: SyncStatus;
+  blockedCollections?: string[];
   roster: GroupRoster[];
   tests: TestDefinition[];
   questions: Question[];
@@ -115,6 +118,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   sessions,
   violations,
   syncStatus,
+  blockedCollections = [],
   roster,
   tests,
   questions,
@@ -150,6 +154,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [bulkStudentsText, setBulkStudentsText] = useState('');
   const [rosterSaveMsg, setRosterSaveMsg] = useState<string | null>(null);
   const [showRulesHelp, setShowRulesHelp] = useState(false);
+  const [rulesCopied, setRulesCopied] = useState(false);
 
   // Global timer form
   const [timerMinutes, setTimerMinutes] = useState<number>(15);
@@ -1298,26 +1303,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex items-center gap-2 text-xs font-mono shrink-0 py-2">
             <span
               className={`w-2 h-2 rounded-full ${
-                syncStatus === 'connected' ? 'bg-[#9ED164]' : 'bg-[#E5A454]'
+                syncStatus === 'permission_denied' || blockedCollections.length > 0
+                  ? 'bg-[#E06C75]'
+                  : syncStatus === 'connected'
+                    ? 'bg-[#9ED164]'
+                    : 'bg-[#E5A454]'
               }`}
               aria-hidden="true"
             />
             <span className="text-[#8EA0B0]">
-              {syncStatus === 'connected'
-                ? 'Firestore подключён'
-                : syncStatus === 'permission_denied'
-                  ? 'Только локальный канал (правила Firestore)'
+              {syncStatus === 'permission_denied' || blockedCollections.length > 0
+                ? `Ошибка прав Firestore (${blockedCollections.length > 0 ? blockedCollections.join(', ') : 'тест'})`
+                : syncStatus === 'connected'
+                  ? 'Firestore подключён'
                   : 'Локальный канал активен'}
             </span>
-            {syncStatus === 'permission_denied' && (
-              <button
-                type="button"
-                onClick={() => setShowRulesHelp((v) => !v)}
-                className="text-[#E5A454] underline ml-1 cursor-pointer"
-              >
-                Как настроить?
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowRulesHelp((v) => !v)}
+              className={`underline ml-1 cursor-pointer ${
+                syncStatus === 'permission_denied' || blockedCollections.length > 0
+                  ? 'text-[#E5A454]'
+                  : 'text-[#8EA0B0] hover:text-white'
+              }`}
+            >
+              {showRulesHelp ? 'Скрыть правила' : 'Правила Firestore'}
+            </button>
           </div>
         </div>
       </div>
@@ -1353,17 +1364,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {showRulesHelp && (
         <div className="bg-[#1C1812] border-b border-[#E5A454]/40 px-6 py-4">
-          <div className="max-w-[1400px] mx-auto text-xs text-[#EBD7B7] space-y-2">
-            <div className="font-semibold text-[#E5A454]">
-              Чтобы данные синхронизировались между устройствами через Firebase it-course-lele:
+          <div className="max-w-[1400px] mx-auto text-xs text-[#EBD7B7] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-[#E5A454]">
+                Полные правила Firestore для работы без GitHub-авторизации студентов (идеи уроков, колесо, сдача лаб, пароли, тесты):
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const snippet = `rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /godot_test_sessions/{docId} { allow read, write: if true; }\n    match /godot_test_violations/{docId} { allow read, write: if true; }\n    match /godot_test_config/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }\n    match /godot_student_accounts/{docId} { allow read, write: if true; }\n    match /godot_password_reset_requests/{docId} { allow read, write: if true; }\n    match /godot_lab_submissions/{docId} { allow read, write: if true; }\n    match /godot_bonus_submissions/{docId} { allow read, write: if true; }\n    match /godot_wheel_spins/{docId} { allow read, write: if true; }\n    match /godot_wheel_limits/{docId} { allow read, write: if true; }\n    match /godot_wheel_time_probe/{docId} { allow read, write: if true; }\n    match /feedback-godot/{docId} { allow read, write: if true; }\n    match /submissions-godot/{docId} { allow read, write: if true; }\n    match /system/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }\n  }\n}`;
+                  navigator.clipboard.writeText(snippet).then(() => {
+                    setRulesCopied(true);
+                    window.setTimeout(() => setRulesCopied(false), 2000);
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded border border-[#E5A454]/60 bg-[#2A2115] text-[#F3D3A7] hover:bg-[#382C1B] cursor-pointer"
+              >
+                {rulesCopied ? <Check className="w-3.5 h-3.5 text-[#9ED164]" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{rulesCopied ? 'Скопировано' : 'Копировать правила'}</span>
+              </button>
             </div>
             <p>
-              Откройте Firebase Console → Firestore Database → Rules и разрешите доступ для коллекций теста:
+              Откройте Firebase Console → Firestore Database → Rules и убедитесь, что для студенческих коллекций не стоит требование <code className="text-[#9ED164]">request.auth != null</code> (так как студенты теперь входят по группе, ФИО и паролю):
             </p>
             <pre className="bg-[#0F141A] p-3 rounded border border-[#344656] font-mono text-[11px] overflow-x-auto text-[#CBEF9C]">
 {`match /godot_test_sessions/{docId} { allow read, write: if true; }
 match /godot_test_violations/{docId} { allow read, write: if true; }
-match /godot_test_config/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }`}
+match /godot_test_config/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }
+match /godot_student_accounts/{docId} { allow read, write: if true; }
+match /godot_password_reset_requests/{docId} { allow read, write: if true; }
+match /godot_lab_submissions/{docId} { allow read, write: if true; }
+match /godot_bonus_submissions/{docId} { allow read, write: if true; }
+match /godot_wheel_spins/{docId} { allow read, write: if true; }
+match /godot_wheel_limits/{docId} { allow read, write: if true; }
+match /godot_wheel_time_probe/{docId} { allow read, write: if true; }
+match /feedback-godot/{docId} { allow read, write: if true; }
+match /submissions-godot/{docId} { allow read, write: if true; }
+match /system/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }`}
             </pre>
           </div>
         </div>
@@ -2024,6 +2061,31 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
         {/* TAB 2: Winter Semester Gradebook, Lab Submissions Queue, Attendance, Defense Dates & Classroom Timer */}
         {activeTab === 'course' && (
           <div className="space-y-6">
+            {/* Quick Section Summary & Anchor Jump Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 p-3.5 rounded-xl border border-[#24303C] bg-[#161E27] text-xs">
+              <span className="font-mono text-[#8EA0B0]">Быстрый переход по разделам:</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="#admin-feedback-panel"
+                  className="px-3 py-1.5 rounded-lg border border-[#32463A] bg-[#11171D] text-[#CBEF9C] hover:border-[#9ED164] font-medium"
+                >
+                  Идеи уроков: <strong className="font-mono">{allFeedback.length}</strong>
+                </a>
+                <a
+                  href="#admin-bonus-panel"
+                  className="px-3 py-1.5 rounded-lg border border-[#2A3744] bg-[#11171D] text-[#D7E0E8] hover:border-[#9ED164] font-medium"
+                >
+                  Доп. задания: <strong className="font-mono">{bonusSubmissions.length}</strong>
+                </a>
+                <a
+                  href="#admin-wheel-panel"
+                  className="px-3 py-1.5 rounded-lg border border-[#4A3B28] bg-[#181410] text-[#F3D3A7] hover:border-[#E5A454] font-medium"
+                >
+                  Колесо удачи: <strong className="font-mono">{wheelSpins.length}</strong>
+                </a>
+              </div>
+            </div>
+
             {/* Streamlined Lab & Project Submissions Review Queue */}
             <div className="rounded-xl border border-[#2E4235] bg-[#151D19] overflow-hidden">
               <div className="p-5 border-b border-[#24322B] flex flex-wrap items-center justify-between gap-3">
@@ -2967,7 +3029,10 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
               </div>
 
               {/* Feedback list */}
-              <div className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden flex flex-col max-h-[460px]">
+              <div
+                id="admin-feedback-panel"
+                className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden flex flex-col max-h-[460px]"
+              >
                 <div className="px-5 py-4 border-b border-[#24303C] flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <MessageSquare className="w-4 h-4 text-[#9ED164]" />
@@ -2985,7 +3050,29 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                   ) : (
                     allFeedback.map((fb) => (
                       <div key={fb.id} className="px-5 py-3.5 space-y-1 text-xs">
-                        <div className="font-semibold text-white">{fb.studentName}</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-semibold text-white truncate">
+                            {fb.studentName}
+                            {fb.group && !fb.studentName.includes(fb.group) ? (
+                              <span className="ml-1.5 font-mono text-[#8EA0B0]">({fb.group})</span>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {fb.timestampMs > 0 && (
+                              <span className="text-[10px] font-mono text-[#6C7E8E]">
+                                {new Date(fb.timestampMs).toLocaleDateString('ru-RU')}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void deleteFeedback(fb.id)}
+                              title="Удалить отзыв"
+                              className="p-1 rounded text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
                         <p className="text-[#B7C5D3] leading-relaxed">{fb.feedback}</p>
                       </div>
                     ))
@@ -2995,7 +3082,10 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
             </div>
 
             {/* Bonus Submissions Overview */}
-            <div className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden">
+            <div
+              id="admin-bonus-panel"
+              className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden"
+            >
               <div className="px-5 py-4 border-b border-[#24303C] flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <GraduationCap className="w-4 h-4 text-[#9ED164]" />
@@ -3055,7 +3145,10 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
             </div>
 
             {/* Wheel of Fortune Spins Log */}
-            <div className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden">
+            <div
+              id="admin-wheel-panel"
+              className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden"
+            >
               <div className="px-5 py-4 border-b border-[#24303C] flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-[#E5A454]" />
@@ -3098,6 +3191,14 @@ match /godot_test_config/{docId} { allow read: if true; allow write: if request.
                         <span className="font-mono text-[11px] text-[#7C8D9C]">
                           {w.dateKey}
                         </span>
+                        <button
+                          type="button"
+                          onClick={() => void deleteWheelSpin(w.id)}
+                          title="Удалить запись"
+                          className="p-1.5 rounded border border-[#344656] bg-[#11171D] text-[#8EA0B0] hover:text-[#E06C75] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   ))

@@ -7,6 +7,8 @@ interface FeedbackModalProps {
   open: boolean;
   onClose: () => void;
   user: User | null;
+  studentUid?: string | null;
+  studentGroup?: string | null;
   fallbackName: string;
 }
 
@@ -14,12 +16,15 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   open,
   onClose,
   user,
+  studentUid = null,
+  studentGroup = null,
   fallbackName,
 }) => {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
+  const [sentNote, setSentNote] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -27,18 +32,27 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     e.preventDefault();
     setSending(true);
     setError(null);
-    const res = await submitFeedback({ user, fallbackName, feedback: text });
+    setSentNote(null);
+    const res = await submitFeedback({
+      user,
+      studentUid,
+      studentGroup,
+      fallbackName,
+      feedback: text,
+    });
     setSending(false);
     if (!res.ok) {
       setError(res.error || 'Не удалось отправить предложение.');
       return;
     }
     setSent(true);
+    setSentNote(res.warning || null);
     setText('');
     window.setTimeout(() => {
       setSent(false);
+      setSentNote(null);
       onClose();
-    }, 1200);
+    }, res.warning ? 2400 : 1200);
   };
 
   return (
@@ -62,8 +76,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
         </div>
 
         {sent ? (
-          <div className="p-4 rounded-lg border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C] text-center">
-            Спасибо! Ваше предложение отправлено преподавателю.
+          <div className="p-4 rounded-lg border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C] text-center space-y-1">
+            <div>Спасибо! Ваше предложение отправлено преподавателю.</div>
+            {sentNote && <div className="text-[#E5A454]">{sentNote}</div>}
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">

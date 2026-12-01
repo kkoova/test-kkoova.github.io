@@ -7,6 +7,7 @@ import {
   Lock,
   LogIn,
   Sparkles,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import {
@@ -70,10 +71,12 @@ const WHEEL_TIERS: WheelTier[] = [
 
 interface GradeCasinoViewProps {
   isSignedIn: boolean;
+  isAdmin?: boolean;
   userUid: string | null;
   userName: string;
   labsCount: number;
   wheelSpins: WheelSpinRecord[];
+  onDeleteSpin?: (id: string) => void;
   onSignIn: () => void;
   onOpenBonus: () => void;
   onOpenTests: () => void;
@@ -81,10 +84,12 @@ interface GradeCasinoViewProps {
 
 export const GradeCasinoView: React.FC<GradeCasinoViewProps> = ({
   isSignedIn,
+  isAdmin = false,
   userUid,
   userName,
   labsCount,
   wheelSpins,
+  onDeleteSpin,
   onSignIn,
   onOpenBonus,
   onOpenTests,
@@ -230,7 +235,7 @@ export const GradeCasinoView: React.FC<GradeCasinoViewProps> = ({
     const tierAtSpin = tier;
 
     if (spinTimeoutRef.current) window.clearTimeout(spinTimeoutRef.current);
-    spinTimeoutRef.current = window.setTimeout(() => {
+    spinTimeoutRef.current = window.setTimeout(async () => {
       setSpinning(false);
       const outcomeText = won
         ? tierAtSpin.winDescription(labAtSpin)
@@ -242,7 +247,7 @@ export const GradeCasinoView: React.FC<GradeCasinoViewProps> = ({
         detail: outcomeText,
       });
 
-      void recordWheelSpin({
+      const saved = await recordWheelSpin({
         uid: userUid,
         userName,
         labName: labAtSpin,
@@ -253,6 +258,11 @@ export const GradeCasinoView: React.FC<GradeCasinoViewProps> = ({
         serverDateKey: freshTime.dateKey,
         serverNowMs: freshTime.serverNowMs,
       });
+      if (!saved.remoteSaved && saved.errorCode === 'permission-denied') {
+        setTimeCheckError(
+          'Сервер Firestore отклонил сохранение крутки (нет прав записи для godot_wheel_spins). Сообщите преподавателю.'
+        );
+      }
     }, 2300);
   };
 
@@ -480,6 +490,60 @@ export const GradeCasinoView: React.FC<GradeCasinoViewProps> = ({
 
         {/* Right: History & 100% Guaranteed Bonus Alternative */}
         <aside className="lg:col-span-5 space-y-5">
+          {isAdmin && (
+            <div className="rounded-xl border border-[#4A3B28] bg-[#161E27] p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-white">
+                  Все крутки студентов ({wheelSpins.length})
+                </h2>
+                <span className="text-[11px] font-mono text-[#E5A454]">Режим преподавателя</span>
+              </div>
+
+              {wheelSpins.length === 0 ? (
+                <div className="p-5 rounded-lg border border-[#24303C] bg-[#11171D] text-center text-xs text-[#7C8D9C]">
+                  Студенты ещё не крутили колесо удачи.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {wheelSpins.slice(0, 50).map((s) => (
+                    <div
+                      key={s.id}
+                      className={`p-3 rounded-lg border text-xs space-y-1 ${
+                        s.won
+                          ? 'border-[#5D8247]/60 bg-[#17231A]'
+                          : 'border-[#2B2024] bg-[#14171D]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-white truncate">
+                          {s.userName} · {s.labName} · {s.tierLabel}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono text-[11px] text-[#7C8D9C]">
+                            {s.dateKey}
+                          </span>
+                          {onDeleteSpin && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteSpin(s.id)}
+                              title="Удалить запись"
+                              className="p-1 rounded text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className={s.won ? 'text-[#9ED164]' : 'text-[#FFB8BE]'}>
+                        {s.outcomeText}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="rounded-xl border border-[#2A3744] bg-[#161E27] p-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-bold text-white">Ваша история круток</h2>

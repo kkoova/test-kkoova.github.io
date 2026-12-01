@@ -138,6 +138,7 @@ export interface FeedbackEntry {
   id: string;
   studentName: string;
   githubUid: string;
+  group?: string;
   feedback: string;
   timestampMs: number;
 }
@@ -463,7 +464,8 @@ export async function submitBonusAssignment(
 }
 
 export function subscribeBonusSubmissions(
-  onUpdate: (items: BonusSubmission[]) => void
+  onUpdate: (items: BonusSubmission[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   onUpdate(readLocalArray<BonusSubmission>(LOCAL_BONUS_KEY));
 
@@ -482,7 +484,8 @@ export function subscribeBonusSubmissions(
       const merged = Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
       onUpdate(merged);
     },
-    () => {
+    (err) => {
+      onError?.(err);
       onUpdate(readLocalArray<BonusSubmission>(LOCAL_BONUS_KEY));
     }
   );
@@ -626,7 +629,8 @@ export async function submitLabWork(params: {
 }
 
 export function subscribeLabSubmissions(
-  onUpdate: (items: LabSubmission[]) => void
+  onUpdate: (items: LabSubmission[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   onUpdate(readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY));
 
@@ -651,7 +655,8 @@ export function subscribeLabSubmissions(
       writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, merged);
       onUpdate(merged);
     },
-    () => {
+    (err) => {
+      onError?.(err);
       onUpdate(readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY));
     }
   );
@@ -1029,7 +1034,7 @@ export async function recordWheelSpin(
     serverDateKey: string;
     serverNowMs: number;
   }
-): Promise<WheelSpinRecord> {
+): Promise<WheelSpinRecord & { remoteSaved: boolean; errorCode?: string }> {
   const { serverDateKey, serverNowMs, ...rest } = entry;
   const record: WheelSpinRecord = {
     ...rest,
@@ -1060,11 +1065,15 @@ export async function recordWheelSpin(
   };
   writeLocalWheelLimit(nextLimit);
 
+  let remoteSaved = false;
+  let errorCode: string | undefined;
+
   try {
     await setDoc(doc(db, 'godot_wheel_spins', record.id), {
       ...record,
       serverCreatedAt: serverTimestamp(),
     });
+    remoteSaved = true;
     const limitSnap = await getDoc(doc(db, 'godot_wheel_limits', entry.uid));
     let remoteCount = 0;
     let remoteMaxDate = serverDateKey;
@@ -1090,14 +1099,16 @@ export async function recordWheelSpin(
       serverUpdatedAt: serverTimestamp(),
     });
   } catch (err) {
+    errorCode = (err as { code?: string })?.code;
     console.warn('Firestore wheel spin save failed, saved locally:', err);
   }
 
-  return record;
+  return { ...record, remoteSaved, errorCode };
 }
 
 export function subscribeWheelSpins(
-  onUpdate: (items: WheelSpinRecord[]) => void
+  onUpdate: (items: WheelSpinRecord[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   onUpdate(readLocalArray<WheelSpinRecord>(LOCAL_WHEEL_SPINS_KEY));
 
@@ -1115,19 +1126,25 @@ export function subscribeWheelSpins(
           const srvMs = raw.serverCreatedAt.toMillis();
           return {
             ...raw,
+            id: raw.id || d.id,
             timestampMs: srvMs,
             dateKey: formatServerDateKey(srvMs),
           };
         }
-        return raw as WheelSpinRecord;
+        return {
+          ...raw,
+          id: raw.id || d.id,
+        } as WheelSpinRecord;
       });
       const map = new Map<string, WheelSpinRecord>();
       for (const l of readLocalArray<WheelSpinRecord>(LOCAL_WHEEL_SPINS_KEY)) map.set(l.id, l);
       for (const r of remote) map.set(r.id, r);
       const merged = Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+      writeLocalArray(LOCAL_WHEEL_SPINS_KEY, merged.slice(0, 300));
       onUpdate(merged);
     },
-    () => {
+    (err) => {
+      onError?.(err);
       onUpdate(readLocalArray<WheelSpinRecord>(LOCAL_WHEEL_SPINS_KEY));
     }
   );
@@ -1152,6 +1169,17 @@ export function subscribeWheelSpins(
     ch?.removeEventListener('message', handleChannel);
     window.removeEventListener('storage', handleStorage);
   };
+}
+
+export async function deleteWheelSpin(id: string): Promise<void> {
+  const local = readLocalArray<WheelSpinRecord>(LOCAL_WHEEL_SPINS_KEY).filter((x) => x.id !== id);
+  writeLocalArray(LOCAL_WHEEL_SPINS_KEY, local);
+  getCourseChannel()?.postMessage({ kind: 'wheel_spins_update', items: local });
+  try {
+    await deleteDoc(doc(db, 'godot_wheel_spins', id));
+  } catch {
+    // ignore
+  }
 }
 
 export async function submitMissionReport(params: {
@@ -1302,59 +1330,63 @@ export function subscribeAllSubmissions(
 }
 
 export async function submitFeedback(params: {
-  user: User | null;
+  user?: User | null;
+  studentUid?: string | null;
+  studentGroup?: string | null;
   fallbackName?: string;
   feedback: string;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{ ok: boolean; error?: string; warning?: string }> {
   const text = params.feedback.trim();
   if (!text) {
     return { ok: false, error: 'Введите текст предложения или отзыва.' };
   }
 
-  const uid = params.user?.uid || 'preview_student';
-  const studentName = params.user?.displayName || params.fallbackName || 'Студент';
+  const uid = params.studentUid || params.user?.uid || 'student';
+  const studentName = params.fallbackName || params.user?.displayName || 'Студент';
+  const group = params.studentGroup?.trim() || undefined;
+  const now = Date.now();
+  const id = `fb_${now}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const entry: FeedbackEntry = {
+    id,
+    studentName,
+    githubUid: uid,
+    ...(group ? { group } : {}),
+    feedback: text,
+    timestampMs: now,
+  };
 
   const localFeed = readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY);
+  const nextLocal = [entry, ...localFeed].slice(0, 150);
+  writeLocalArray(LOCAL_FEEDBACK_KEY, nextLocal);
+  getCourseChannel()?.postMessage({ kind: 'feedback_update', items: nextLocal });
 
-  if (params.user) {
-    try {
-      const docRef = await addDoc(collection(db, 'feedback-godot'), {
-        studentName,
-        githubUid: uid,
-        feedback: text,
-        timestamp: serverTimestamp(),
-      });
-      writeLocalArray(LOCAL_FEEDBACK_KEY, [
-        {
-          id: docRef.id,
-          studentName,
-          githubUid: uid,
-          feedback: text,
-          timestampMs: Date.now(),
-        },
-        ...localFeed,
-      ]);
-      return { ok: true };
-    } catch (err) {
-      console.warn('Firestore feedback failed, saving locally:', err);
+  try {
+    await setDoc(doc(db, 'feedback-godot', id), {
+      ...entry,
+      timestamp: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    console.warn('Firestore feedback save failed, saved locally:', err);
+    if (code === 'permission-denied') {
+      return {
+        ok: false,
+        error:
+          'Сервер Firestore отклонил сохранение (нет прав записи для feedback-godot). Сообщите преподавателю.',
+      };
     }
+    return {
+      ok: true,
+      warning: 'Сохранено в браузере (нет связи с сервером Firestore).',
+    };
   }
-
-  writeLocalArray(LOCAL_FEEDBACK_KEY, [
-    {
-      id: `fb_${Date.now()}`,
-      studentName,
-      githubUid: uid,
-      feedback: text,
-      timestampMs: Date.now(),
-    },
-    ...localFeed,
-  ]);
-  return { ok: true };
 }
 
 export function subscribeAllFeedback(
-  onUpdate: (items: FeedbackEntry[]) => void
+  onUpdate: (items: FeedbackEntry[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   onUpdate(readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY));
 
@@ -1363,25 +1395,65 @@ export function subscribeAllFeedback(
     orderBy('timestamp', 'desc'),
     limit(100)
   );
-  return onSnapshot(
+  const unsubFirestore = onSnapshot(
     q,
     (snap) => {
       const remote: FeedbackEntry[] = snap.docs.map((d) => {
         const data = d.data();
+        const tsMs = extractMillis(data.timestamp) || Number(data.timestampMs) || Date.now();
         return {
-          id: d.id,
+          id: data.id || d.id,
           studentName: data.studentName || 'Студент',
           githubUid: data.githubUid || '',
+          ...(data.group ? { group: String(data.group) } : {}),
           feedback: data.feedback || '',
-          timestampMs: extractMillis(data.timestamp),
+          timestampMs: tsMs,
         };
       });
-      onUpdate(remote);
+      const map = new Map<string, FeedbackEntry>();
+      for (const l of readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY)) map.set(l.id, l);
+      for (const r of remote) map.set(r.id, r);
+      const merged = Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+      writeLocalArray(LOCAL_FEEDBACK_KEY, merged.slice(0, 150));
+      onUpdate(merged);
     },
-    () => {
-      // keep local
+    (err) => {
+      onError?.(err);
+      onUpdate(readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY));
     }
   );
+
+  const ch = getCourseChannel();
+  const handleChannel = (ev: MessageEvent) => {
+    if (ev.data?.kind === 'feedback_update' && Array.isArray(ev.data.items)) {
+      onUpdate(ev.data.items);
+    }
+  };
+  ch?.addEventListener('message', handleChannel);
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key === LOCAL_FEEDBACK_KEY) {
+      onUpdate(readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY));
+    }
+  };
+  window.addEventListener('storage', handleStorage);
+
+  return () => {
+    unsubFirestore();
+    ch?.removeEventListener('message', handleChannel);
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
+export async function deleteFeedback(id: string): Promise<void> {
+  const local = readLocalArray<FeedbackEntry>(LOCAL_FEEDBACK_KEY).filter((x) => x.id !== id);
+  writeLocalArray(LOCAL_FEEDBACK_KEY, local);
+  getCourseChannel()?.postMessage({ kind: 'feedback_update', items: local });
+  try {
+    await deleteDoc(doc(db, 'feedback-godot', id));
+  } catch {
+    // ignore
+  }
 }
 
 export function subscribeGlobalTimer(

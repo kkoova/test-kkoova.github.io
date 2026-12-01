@@ -36,6 +36,7 @@ import {
 import {
   BonusConfig,
   BonusSubmission,
+  deleteWheelSpin,
   FeedbackEntry,
   GlobalTimerState,
   LabSubmission,
@@ -184,6 +185,7 @@ export default function App() {
   const [sessions, setSessions] = useState<StudentSession[]>([]);
   const [violationsFeed, setViolationsFeed] = useState<ViolationEvent[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('connecting');
+  const [blockedCollections, setBlockedCollections] = useState<string[]>([]);
   const [allFeedback, setAllFeedback] = useState<FeedbackEntry[]>([]);
   const [bonusSubmissions, setBonusSubmissions] = useState<BonusSubmission[]>([]);
   const [labSubmissions, setLabSubmissions] = useState<LabSubmission[]>([]);
@@ -298,6 +300,13 @@ export default function App() {
     let unsubLabSubs = () => {};
     let unsubWheel = () => {};
 
+    const reportBlocked = (colName: string) => (err: unknown) => {
+      const code = (err as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        setBlockedCollections((prev) => (prev.includes(colName) ? prev : [...prev, colName]));
+      }
+    };
+
     if (isAdmin || view === 'admin' || view === 'monitor' || profileOpen) {
       unsubTel = subscribeTelemetry({
         onSessions: setSessions,
@@ -305,17 +314,23 @@ export default function App() {
         onStatus: setSyncStatus,
       });
     }
-    if (isAdmin) {
-      unsubFeed = subscribeAllFeedback(setAllFeedback);
+    if (isAdmin || view === 'admin') {
+      unsubFeed = subscribeAllFeedback(setAllFeedback, reportBlocked('feedback-godot'));
     }
     if (isAdmin || view === 'bonus' || view === 'admin') {
-      unsubBonus = subscribeBonusSubmissions(setBonusSubmissions);
+      unsubBonus = subscribeBonusSubmissions(
+        setBonusSubmissions,
+        reportBlocked('godot_bonus_submissions')
+      );
     }
     if (isAdmin || isSignedIn || view === 'course' || view === 'lesson' || view === 'project' || view === 'admin') {
-      unsubLabSubs = subscribeLabSubmissions(setLabSubmissions);
+      unsubLabSubs = subscribeLabSubmissions(
+        setLabSubmissions,
+        reportBlocked('godot_lab_submissions')
+      );
     }
     if (isAdmin || view === 'casino' || view === 'admin') {
-      unsubWheel = subscribeWheelSpins(setWheelSpins);
+      unsubWheel = subscribeWheelSpins(setWheelSpins, reportBlocked('godot_wheel_spins'));
     }
 
     return () => {
@@ -792,6 +807,7 @@ export default function App() {
           sessions={sessions}
           violations={violationsFeed}
           syncStatus={syncStatus}
+          blockedCollections={blockedCollections}
           roster={roster}
           tests={tests}
           questions={questions}
@@ -1103,6 +1119,7 @@ export default function App() {
         ) : view === 'casino' ? (
           <GradeCasinoView
             isSignedIn={isSignedIn}
+            isAdmin={isAdmin}
             userUid={
               studentSession?.id ||
               (studentViewMode ? 'teacher_student_preview' : firebaseUser?.uid || null)
@@ -1110,6 +1127,7 @@ export default function App() {
             userName={userLabel}
             labsCount={gradebook.labsCount || 6}
             wheelSpins={wheelSpins}
+            onDeleteSpin={(id) => void deleteWheelSpin(id)}
             onSignIn={() => setView('course')}
             onOpenBonus={() => setView('bonus')}
             onOpenTests={() => setView('test_start')}
@@ -1217,6 +1235,11 @@ export default function App() {
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
         user={firebaseUser}
+        studentUid={
+          studentSession?.id ||
+          (studentViewMode ? 'teacher_preview' : firebaseUser?.uid || null)
+        }
+        studentGroup={lockedStudent?.group || studentSession?.group || null}
         fallbackName={userLabel}
       />
     </div>
