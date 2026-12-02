@@ -523,6 +523,56 @@ export async function deleteBonusSubmission(id: string): Promise<void> {
   }
 }
 
+export interface LabAiReview {
+  checkedAtMs: number;
+  workKey: string;
+  workLabel: string;
+  sourceType: 'github' | 'zip' | 'zip_url';
+  sourceLabel: string;
+  projectName: string;
+  tscnCount: number;
+  gdCount: number;
+  assetCount: number;
+  commitCount: number | null;
+  heuristicAiScore: number;
+  heuristicFlags: string[];
+  scenesSummaryShort: string[];
+  preliminaryGrade: 2 | 3 | 4 | 5;
+  aiLikelihoodPercent: number;
+  aiVerdict: 'independent' | 'assisted' | 'likely_ai';
+  aiSignals: string[];
+  errors: string[];
+  strengths: string[];
+  sceneSummary: string;
+  recommendation: 'submit' | 'rework';
+  summary: string;
+}
+
+export type LabPrecheckResponse =
+  | (LabAiReview & {
+      ok: true;
+      rejected: false;
+      cached: boolean;
+    })
+  | {
+      ok: false;
+      rejected: true;
+      code:
+        | 'INVALID_INPUT'
+        | 'UNSUPPORTED_CLOUD_LINK'
+        | 'REPO_NOT_FOUND'
+        | 'ARCHIVE_ERROR'
+        | 'NOT_GODOT_PROJECT'
+        | 'EMPTY_PROJECT';
+      message: string;
+      details?: string;
+    }
+  | {
+      ok: false;
+      rejected: false;
+      error: string;
+    };
+
 export interface LabSubmission {
   id: string;
   studentName: string;
@@ -532,13 +582,84 @@ export interface LabSubmission {
   workKey: string;
   workLabel: string;
   submissionUrl: string;
+  archiveFileName?: string;
   submittedInMmis?: boolean;
   note: string;
   status: 'pending' | 'graded' | 'returned';
   assignedGrade?: GradeValue;
   teacherComment?: string;
+  aiReview?: LabAiReview | null;
   submittedAtMs: number;
   reviewedAtMs?: number | null;
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Не удалось прочитать выбранный файл.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function runLabPrecheck(params: {
+  workKey: string;
+  workLabel: string;
+  submissionUrl?: string;
+  archiveFile?: File | null;
+}): Promise<LabPrecheckResponse> {
+  let archiveBase64: string | undefined;
+  let archiveFileName: string | undefined;
+
+  if (params.archiveFile) {
+    if (params.archiveFile.size > 20 * 1024 * 1024) {
+      return {
+        ok: false,
+        rejected: true,
+        code: 'ARCHIVE_ERROR',
+        message: 'Размер файла превышает 20 МБ.',
+        details:
+          'Удалите скрытую папку .godot внутри проекта перед упаковкой в .zip — она содержит кэш и весит десятки мегабайт.',
+      };
+    }
+    archiveFileName = params.archiveFile.name;
+    archiveBase64 = await fileToBase64(params.archiveFile);
+  }
+
+  const res = await fetch('/api/lab-precheck', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workKey: params.workKey,
+      workLabel: params.workLabel,
+      submissionUrl: params.submissionUrl?.trim() || '',
+      archiveBase64,
+      archiveFileName,
+    }),
+  });
+
+  const data = (await res.json()) as LabPrecheckResponse;
+  return data;
 }
 
 export function getSubmissionAuthors(
@@ -583,8 +704,10 @@ export async function submitLabWork(params: {
   workKey: string;
   workLabel: string;
   submissionUrl: string;
+  archiveFileName?: string;
   submittedInMmis?: boolean;
   note?: string;
+  aiReview?: LabAiReview | null;
 }): Promise<LabSubmission> {
   const now = Date.now();
   const group = params.group.trim();
@@ -603,11 +726,13 @@ export async function submitLabWork(params: {
     workKey: params.workKey.trim(),
     workLabel: params.workLabel.trim(),
     submissionUrl: params.submissionUrl.trim(),
+    archiveFileName: params.archiveFileName?.trim() || undefined,
     submittedInMmis: Boolean(params.submittedInMmis),
     note: (params.note || '').trim(),
     status: 'pending',
     assignedGrade: null,
     teacherComment: '',
+    aiReview: params.aiReview ? stripUndefinedDeep(params.aiReview) : null,
     submittedAtMs: now,
     reviewedAtMs: null,
   };
@@ -618,14 +743,36 @@ export async function submitLabWork(params: {
   getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
 
   try {
-    const payload: Record<string, unknown> = { ...record };
-    if (!payload.missionId) delete payload.missionId;
+    const payload = stripUndefinedDeep({ ...record }) as Record<string, unknown>;
     await setDoc(doc(db, 'godot_lab_submissions', id), payload);
   } catch (err) {
     console.warn('Firestore lab submission failed, saved locally:', err);
   }
 
   return record;
+}
+
+export async function saveLabAiReview(
+  id: string,
+  aiReview: LabAiReview
+): Promise<void> {
+  const cleanReview = stripUndefinedDeep(aiReview);
+  const local = readLocalArray<LabSubmission>(LOCAL_LAB_SUBMISSIONS_KEY);
+  const nextLocal = local.map((item) =>
+    item.id === id ? { ...item, aiReview: cleanReview } : item
+  );
+  writeLocalArray(LOCAL_LAB_SUBMISSIONS_KEY, nextLocal);
+  getCourseChannel()?.postMessage({ kind: 'lab_submissions_update', items: nextLocal });
+
+  try {
+    await setDoc(
+      doc(db, 'godot_lab_submissions', id),
+      { aiReview: cleanReview },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('Firestore aiReview save failed, saved locally:', err);
+  }
 }
 
 export function subscribeLabSubmissions(

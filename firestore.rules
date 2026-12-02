@@ -1,0 +1,236 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1";
+    }
+
+    function validStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // 1. Конфигурация курса, тесты, вопросы, группы и ВСЕ оценки в ведомости (gradebook)
+    // Читать могут все, менять — ТОЛЬКО преподаватель.
+    match /godot_test_config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 2. Глобальный таймер класса — меняет ТОЛЬКО преподаватель.
+    match /system/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 3. Сессии тестирования:
+    // Студент может создать сессию (status == 'in_progress', 0 нарушений, без оценки)
+    // и обновлять её, пока тест НЕ завершён. После status == 'completed' менять оценку или
+    // удалять запись может ТОЛЬКО преподаватель.
+    match /godot_test_sessions/{docId} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create: if isAdmin() || (
+        request.resource.data.status == 'in_progress' &&
+        request.resource.data.violationsCount == 0 &&
+        request.resource.data.score == null &&
+        request.resource.data.percentage == null &&
+        request.resource.data.gradeLabel == null &&
+        !('manualGrade5' in request.resource.data) &&
+        !('gradeEditedByTeacher' in request.resource.data) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        request.resource.data.totalQuestions is int &&
+        request.resource.data.totalQuestions > 0 &&
+        request.resource.data.totalQuestions <= 200
+      );
+      allow update: if isAdmin() || (
+        resource.data.status != 'completed' &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.testId == resource.data.testId &&
+        request.resource.data.totalQuestions == resource.data.totalQuestions &&
+        request.resource.data.violationsCount is int &&
+        request.resource.data.violationsCount >= resource.data.violationsCount &&
+        !('manualGrade5' in request.resource.data) &&
+        !('gradeEditedByTeacher' in request.resource.data) &&
+        (
+          (
+            request.resource.data.status in ['in_progress', 'violation_paused'] &&
+            request.resource.data.score == resource.data.score &&
+            request.resource.data.percentage == resource.data.percentage &&
+            request.resource.data.gradeLabel == resource.data.gradeLabel
+          ) ||
+          (
+            request.resource.data.status == 'completed' &&
+            request.resource.data.score is int &&
+            request.resource.data.score >= 0 &&
+            request.resource.data.score <= resource.data.totalQuestions &&
+            request.resource.data.percentage is int &&
+            request.resource.data.percentage >= 0 &&
+            request.resource.data.percentage <= 100
+          )
+        )
+      );
+    }
+
+    // 4. Журнал нарушений на тесте — студент только добавляет, удалять/править может ТОЛЬКО преподаватель.
+    match /godot_test_violations/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.sessionId, 1, 120) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.label, 1, 300)
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // 5. Сдача лабораторных и предзащиты:
+    // Студент может отправить работу ТОЛЬКО со статусом 'pending', assignedGrade == null
+    // и пустым комментарием преподавателя, и не может перезаписать уже оценённую работу.
+    // Выставлять оценку ('graded'), отправлять на доработку ('returned') и удалять может ТОЛЬКО преподаватель.
+    match /godot_lab_submissions/{docId} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create: if isAdmin() || (
+        request.resource.data.status == 'pending' &&
+        request.resource.data.assignedGrade == null &&
+        request.resource.data.teacherComment == '' &&
+        request.resource.data.reviewedAtMs == null &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.workKey, 1, 80) &&
+        validStr(request.resource.data.workLabel, 1, 120) &&
+        validStr(request.resource.data.submissionUrl, 1, 500)
+      );
+      allow update: if isAdmin() || (
+        resource.data.status != 'graded' &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.workKey == resource.data.workKey &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.assignedGrade == null &&
+        request.resource.data.teacherComment == '' &&
+        request.resource.data.reviewedAtMs == null &&
+        validStr(request.resource.data.submissionUrl, 1, 500)
+      );
+    }
+
+    // 6. Дополнительные задания — студент только создаёт запись, редактировать/удалять может ТОЛЬКО преподаватель.
+    match /godot_bonus_submissions/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        request.resource.data.kind in ['quiz', 'project'] &&
+        (!('score' in request.resource.data) || (
+          request.resource.data.score is int &&
+          request.resource.data.score >= 0 &&
+          request.resource.data.score <= 5
+        ))
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // 7. Колесо удачи:
+    // Спины нельзя удалять или подделывать задним числом.
+    // Дневной лимит (godot_wheel_limits) строго монотонный: студент не может сбросить счётчик до 0.
+    match /godot_wheel_spins/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.uid, 1, 160) &&
+        validStr(request.resource.data.userName, 1, 200) &&
+        validStr(request.resource.data.labName, 1, 80) &&
+        request.resource.data.won is bool
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /godot_wheel_limits/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.count is int &&
+        request.resource.data.count >= 1 &&
+        request.resource.data.count <= 3
+      );
+      allow update: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.count is int &&
+        request.resource.data.count >= 1 &&
+        request.resource.data.count <= 3 &&
+        (
+          (
+            request.resource.data.dateKey == resource.data.dateKey &&
+            request.resource.data.count > resource.data.count &&
+            request.resource.data.maxDateKey >= resource.data.maxDateKey
+          ) ||
+          (
+            request.resource.data.dateKey > resource.data.maxDateKey &&
+            request.resource.data.count == 1
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /godot_wheel_time_probe/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.ping == request.time
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 8. Аккаунты студентов (Группа + ФИО + хэш пароля):
+    // Создать можно только ещё НЕ занятое ФИО. Менять пароль/хэш или удалять аккаунт может ТОЛЬКО преподаватель.
+    // При повторном входе студент может обновить только lastLoginAtMs, не меняя хэш/соль/ФИО.
+    match /godot_student_accounts/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        !exists(/databases/$(database)/documents/godot_student_accounts/$(docId)) &&
+        request.resource.data.id == docId &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.passwordHash, 16, 256) &&
+        validStr(request.resource.data.salt, 8, 128)
+      );
+      allow update: if isAdmin() || (
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.passwordHash == resource.data.passwordHash &&
+        request.resource.data.salt == resource.data.salt &&
+        request.resource.data.createdAtMs == resource.data.createdAtMs
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 9. Запросы на сброс пароля — студент может подать заявку на свой ID, закрывает/удаляет ТОЛЬКО преподаватель.
+    match /godot_password_reset_requests/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() || (
+        request.resource.data.accountId == docId &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.studentName, 1, 160)
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 10. Идеи и отзывы — студент может только отправить, удалять/править может ТОЛЬКО преподаватель.
+    match /feedback-godot/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.studentName, 1, 200) &&
+        validStr(request.resource.data.feedback, 1, 2000)
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Запретить всё остальное по умолчанию
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

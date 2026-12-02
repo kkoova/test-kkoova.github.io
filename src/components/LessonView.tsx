@@ -7,7 +7,6 @@ import {
   Copy,
   ExternalLink,
   Link2,
-  Send,
   Skull,
   Users,
 } from 'lucide-react';
@@ -16,12 +15,15 @@ import {
   doesSubmissionIncludeStudent,
   fetchLessonDoc,
   getSubmissionAuthors,
+  LabAiReview,
+  LabPrecheckResponse,
   LabSubmission,
   LessonData,
   Mission,
   submitLabWork,
   triggerGlobalTimer,
 } from '../services/courseService';
+import { LabAiReviewCard, LabPrecheckPanel } from './LabPrecheckPanel';
 import {
   formatGradeValue,
   GradebookConfig,
@@ -158,6 +160,8 @@ export const LessonView: React.FC<LessonViewProps> = ({
   const [author1, setAuthor1] = useState<string>(() => lockedStudent?.studentName || '');
   const [author2, setAuthor2] = useState<string>('');
   const [submissionUrl, setSubmissionUrl] = useState<string>('');
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [precheckResult, setPrecheckResult] = useState<LabPrecheckResponse | null>(null);
   const [note, setNote] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [submitErr, setSubmitErr] = useState<string | null>(null);
@@ -193,7 +197,8 @@ export const LessonView: React.FC<LessonViewProps> = ({
 
   useEffect(() => {
     if (existingSubmission) {
-      setSubmissionUrl(existingSubmission.submissionUrl || '');
+      const rawUrl = existingSubmission.submissionUrl || '';
+      setSubmissionUrl(rawUrl.startsWith('archive://') ? '' : rawUrl);
       setNote(existingSubmission.note || '');
       const others = getSubmissionAuthors(existingSubmission).filter(
         (name) => name !== activeAuthor1
@@ -204,6 +209,8 @@ export const LessonView: React.FC<LessonViewProps> = ({
       setNote('');
       setAuthor2('');
     }
+    setArchiveFile(null);
+    setPrecheckResult(null);
     setSubmitErr(null);
     setSubmitOk(null);
   }, [docName, existingSubmission?.id, activeAuthor1]);
@@ -233,8 +240,7 @@ export const LessonView: React.FC<LessonViewProps> = ({
     }
   };
 
-  const handleSubmitLessonWork = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleConfirmSubmitWithReview = async (aiReview: LabAiReview | null) => {
     setSubmitErr(null);
     setSubmitOk(null);
 
@@ -244,15 +250,16 @@ export const LessonView: React.FC<LessonViewProps> = ({
     }
 
     const urlTrimmed = submissionUrl.trim();
-    if (!urlTrimmed) {
-      setSubmitErr('Укажите ссылку на GitHub, Яндекс.Диск, Google Drive или архив с проектом.');
-      return;
-    }
-    if (!/^https?:\/\/.+/i.test(urlTrimmed)) {
+    if (urlTrimmed && !/^https?:\/\/.+/i.test(urlTrimmed)) {
       setSubmitErr('Ссылка должна начинаться с http:// или https://.');
       return;
     }
+    if (!urlTrimmed && !archiveFile) {
+      setSubmitErr('Укажите ссылку на GitHub / архив или прикрепите .zip-файл проекта.');
+      return;
+    }
 
+    const effectiveUrl = urlTrimmed || `archive://${archiveFile!.name}`;
     const authors = [activeAuthor1];
     if (author2 && author2 !== activeAuthor1) {
       authors.push(author2);
@@ -267,11 +274,14 @@ export const LessonView: React.FC<LessonViewProps> = ({
         missionId: matchedMission?.id,
         workKey: workMeta.workKey,
         workLabel: workMeta.workLabel,
-        submissionUrl: urlTrimmed,
+        submissionUrl: effectiveUrl,
+        archiveFileName: archiveFile?.name,
         submittedInMmis: false,
         note,
+        aiReview,
       });
       markMissionStepsCompleted();
+      setPrecheckResult(null);
       setSubmitOk(
         authors.length === 2
           ? `${workMeta.workLabel} отправлена для двоих (${authors.join(' + ')}) и отмечена выполненной на карте!`
@@ -599,7 +609,16 @@ export const LessonView: React.FC<LessonViewProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmitLessonWork} className="space-y-4">
+          {existingSubmission?.aiReview && !precheckResult && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-mono text-[#9ED164]">
+                Сохранённый отчёт автопроверки по сданной работе:
+              </div>
+              <LabAiReviewCard review={existingSubmission.aiReview} compact />
+            </div>
+          )}
+
+          <div className="space-y-4">
             {/* Group & Authors (up to 2) */}
             <div className="p-4 rounded-lg border border-[#2A3744] bg-[#11171D] space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -695,19 +714,26 @@ export const LessonView: React.FC<LessonViewProps> = ({
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-mono text-[#8EA0B0] mb-1.5">
-                  Ссылка на GitHub или архив с проектом
+                  Ссылка на публичный GitHub или прямой .zip-архив (необязательно, если прикрепите .zip ниже)
                 </label>
                 <div className="relative">
                   <Link2 className="w-4 h-4 text-[#6C7E8E] absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
-                    type="url"
-                    required
+                    type="text"
                     value={submissionUrl}
-                    onChange={(e) => setSubmissionUrl(e.target.value)}
-                    placeholder="https://github.com/username/project или ссылка на архив (Яндекс.Диск / Google Drive)"
+                    onChange={(e) => {
+                      setSubmissionUrl(e.target.value);
+                      setPrecheckResult(null);
+                    }}
+                    placeholder="https://github.com/username/project"
                     className="w-full bg-[#0F141A] border border-[#344656] rounded-lg pl-10 pr-3.5 py-2.5 text-sm text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
                   />
                 </div>
+                {existingSubmission?.archiveFileName && (
+                  <div className="mt-1.5 text-[11px] font-mono text-[#7CC4FA]">
+                    Ранее отправлен архив: {existingSubmission.archiveFileName}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -724,6 +750,20 @@ export const LessonView: React.FC<LessonViewProps> = ({
               </div>
             </div>
 
+            <LabPrecheckPanel
+              workKey={workMeta.workKey}
+              workLabel={workMeta.workLabel}
+              submissionUrl={submissionUrl}
+              archiveFile={archiveFile}
+              onArchiveFileChange={setArchiveFile}
+              precheckResult={precheckResult}
+              onPrecheckResult={setPrecheckResult}
+              onConfirmSubmitWithReview={handleConfirmSubmitWithReview}
+              submitting={submitting}
+              canSelectAuthors={Boolean(activeGroup && activeAuthor1)}
+              isPresentationWork={workMeta.workKey === 'project_defense'}
+            />
+
             {submitErr && (
               <div className="p-3 rounded-lg border border-[#E06C75]/50 bg-[#2D181B] text-xs text-[#FFB8BE]">
                 {submitErr}
@@ -736,36 +776,15 @@ export const LessonView: React.FC<LessonViewProps> = ({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              {existingSubmission ? (
-                <span className="text-xs text-[#9FB0C0]">
-                  Отправлено для:{' '}
-                  <strong className="text-white">
-                    {getSubmissionAuthors(existingSubmission).join(' + ')}
-                  </strong>
-                </span>
-              ) : (
-                <span className="text-xs text-[#8EA0B0]">
-                  После отправки статус сразу обновится в карте миссий
-                </span>
-              )}
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#9ED164] text-[#111912] text-sm font-bold hover:bg-[#B4E07F] transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-4 h-4" />
-                <span>
-                  {submitting
-                    ? 'Отправка...'
-                    : existingSubmission
-                      ? 'Обновить отправленную работу'
-                      : 'Сдать работу преподавателю'}
-                </span>
-              </button>
-            </div>
-          </form>
+            {existingSubmission && (
+              <div className="text-xs text-[#9FB0C0]">
+                Отправлено для:{' '}
+                <strong className="text-white">
+                  {getSubmissionAuthors(existingSubmission).join(' + ')}
+                </strong>
+              </div>
+            )}
+          </div>
         </section>
       )}
     </div>

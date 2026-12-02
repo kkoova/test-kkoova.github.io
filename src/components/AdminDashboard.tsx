@@ -13,6 +13,7 @@ import {
   Eye,
   GraduationCap,
   KeyRound,
+  Loader2,
   Lock,
   Maximize2,
   MessageSquare,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Trash2,
   Unlock,
@@ -43,11 +45,14 @@ import {
   FeedbackEntry,
   getSubmissionAuthors,
   GlobalTimerState,
+  LabAiReview,
   LabSubmission,
   LessonData,
   Mission,
   returnLabWorkByTeacher,
   reviewLabSubmission,
+  runLabPrecheck,
+  saveLabAiReview,
   stopGlobalTimer,
   triggerGlobalTimer,
   WheelSpinRecord,
@@ -84,8 +89,229 @@ import {
 } from '../services/telemetryService';
 import { QuestionEditorModal } from './QuestionEditorModal';
 import { MissionEditorPanel } from './MissionEditorPanel';
+import { LabAiReviewCard } from './LabPrecheckPanel';
 
 const MMIS_TRANSFERRED_STORAGE_KEY = 'godot_mmis_transferred_v1';
+
+const HARDENED_FIRESTORE_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1";
+    }
+
+    function validStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Конфигурация, тесты, вопросы, группы и ВСЕ оценки в ведомости — меняет ТОЛЬКО преподаватель
+    match /godot_test_config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Таймер класса — меняет ТОЛЬКО преподаватель
+    match /system/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Сессии тестирования: после завершения менять оценку или удалять может ТОЛЬКО преподаватель
+    match /godot_test_sessions/{docId} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create: if isAdmin() || (
+        request.resource.data.status == 'in_progress' &&
+        request.resource.data.violationsCount == 0 &&
+        request.resource.data.score == null &&
+        request.resource.data.percentage == null &&
+        request.resource.data.gradeLabel == null &&
+        !('manualGrade5' in request.resource.data) &&
+        !('gradeEditedByTeacher' in request.resource.data) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        request.resource.data.totalQuestions is int &&
+        request.resource.data.totalQuestions > 0 &&
+        request.resource.data.totalQuestions <= 200
+      );
+      allow update: if isAdmin() || (
+        resource.data.status != 'completed' &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.testId == resource.data.testId &&
+        request.resource.data.totalQuestions == resource.data.totalQuestions &&
+        request.resource.data.violationsCount is int &&
+        request.resource.data.violationsCount >= resource.data.violationsCount &&
+        !('manualGrade5' in request.resource.data) &&
+        !('gradeEditedByTeacher' in request.resource.data) &&
+        (
+          (
+            request.resource.data.status in ['in_progress', 'violation_paused'] &&
+            request.resource.data.score == resource.data.score &&
+            request.resource.data.percentage == resource.data.percentage &&
+            request.resource.data.gradeLabel == resource.data.gradeLabel
+          ) ||
+          (
+            request.resource.data.status == 'completed' &&
+            request.resource.data.score is int &&
+            request.resource.data.score >= 0 &&
+            request.resource.data.score <= resource.data.totalQuestions &&
+            request.resource.data.percentage is int &&
+            request.resource.data.percentage >= 0 &&
+            request.resource.data.percentage <= 100
+          )
+        )
+      );
+    }
+
+    match /godot_test_violations/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.sessionId, 1, 120) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.label, 1, 300)
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Сдача работ: студент может только отправить работу со статусом 'pending' и без оценки
+    match /godot_lab_submissions/{docId} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create: if isAdmin() || (
+        request.resource.data.status == 'pending' &&
+        request.resource.data.assignedGrade == null &&
+        request.resource.data.teacherComment == '' &&
+        request.resource.data.reviewedAtMs == null &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.workKey, 1, 80) &&
+        validStr(request.resource.data.workLabel, 1, 120) &&
+        validStr(request.resource.data.submissionUrl, 1, 500)
+      );
+      allow update: if isAdmin() || (
+        resource.data.status != 'graded' &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.workKey == resource.data.workKey &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.assignedGrade == null &&
+        request.resource.data.teacherComment == '' &&
+        request.resource.data.reviewedAtMs == null &&
+        validStr(request.resource.data.submissionUrl, 1, 500)
+      );
+    }
+
+    match /godot_bonus_submissions/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.group, 1, 80) &&
+        request.resource.data.kind in ['quiz', 'project'] &&
+        (!('score' in request.resource.data) || (
+          request.resource.data.score is int &&
+          request.resource.data.score >= 0 &&
+          request.resource.data.score <= 5
+        ))
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /godot_wheel_spins/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.uid, 1, 160) &&
+        validStr(request.resource.data.userName, 1, 200) &&
+        validStr(request.resource.data.labName, 1, 80) &&
+        request.resource.data.won is bool
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /godot_wheel_limits/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.count is int &&
+        request.resource.data.count >= 1 &&
+        request.resource.data.count <= 3
+      );
+      allow update: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.count is int &&
+        request.resource.data.count >= 1 &&
+        request.resource.data.count <= 3 &&
+        (
+          (
+            request.resource.data.dateKey == resource.data.dateKey &&
+            request.resource.data.count > resource.data.count &&
+            request.resource.data.maxDateKey >= resource.data.maxDateKey
+          ) ||
+          (
+            request.resource.data.dateKey > resource.data.maxDateKey &&
+            request.resource.data.count == 1
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /godot_wheel_time_probe/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() || (
+        request.resource.data.uid == docId &&
+        request.resource.data.ping == request.time
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Аккаунты студентов: чужой или уже занятый пароль перезаписать нельзя
+    match /godot_student_accounts/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        !exists(/databases/$(database)/documents/godot_student_accounts/$(docId)) &&
+        request.resource.data.id == docId &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.studentName, 1, 160) &&
+        validStr(request.resource.data.passwordHash, 16, 256) &&
+        validStr(request.resource.data.salt, 8, 128)
+      );
+      allow update: if isAdmin() || (
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.group == resource.data.group &&
+        request.resource.data.studentName == resource.data.studentName &&
+        request.resource.data.passwordHash == resource.data.passwordHash &&
+        request.resource.data.salt == resource.data.salt &&
+        request.resource.data.createdAtMs == resource.data.createdAtMs
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /godot_password_reset_requests/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() || (
+        request.resource.data.accountId == docId &&
+        validStr(request.resource.data.group, 1, 80) &&
+        validStr(request.resource.data.studentName, 1, 160)
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /feedback-godot/{docId} {
+      allow read: if true;
+      allow create: if isAdmin() || (
+        validStr(request.resource.data.studentName, 1, 200) &&
+        validStr(request.resource.data.feedback, 1, 2000)
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}`;
 
 interface AdminDashboardProps {
   sessions: StudentSession[];
@@ -188,6 +414,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [submissionFilter, setSubmissionFilter] = useState<'pending' | 'returned' | 'all'>('pending');
   const [returningSubId, setReturningSubId] = useState<string | null>(null);
   const [returnComment, setReturnComment] = useState<string>('');
+  const [checkingSubId, setCheckingSubId] = useState<string | null>(null);
+  const [subCheckErrorMap, setSubCheckErrorMap] = useState<Record<string, string>>({});
   const [gradebookReturnModal, setGradebookReturnModal] = useState<{
     group: string;
     studentName: string;
@@ -656,6 +884,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
 
     await persistGradebook({ ...gradebook, records: nextRecords }, msg);
+  };
+
+  const handleRunTeacherSubPrecheck = async (sub: LabSubmission) => {
+    if (!/^https?:\/\//i.test(sub.submissionUrl || '')) {
+      setSubCheckErrorMap((prev) => ({
+        ...prev,
+        [sub.id]:
+          'Работа сдана локальным .zip-архивом — повторная проверка с сервера возможна только по публичной ссылке (GitHub / прямой .zip).',
+      }));
+      return;
+    }
+    setCheckingSubId(sub.id);
+    setSubCheckErrorMap((prev) => {
+      const next = { ...prev };
+      delete next[sub.id];
+      return next;
+    });
+    try {
+      const res = await runLabPrecheck({
+        workKey: sub.workKey,
+        workLabel: sub.workLabel,
+        submissionUrl: sub.submissionUrl,
+      });
+      if (res.ok) {
+        await saveLabAiReview(sub.id, res as LabAiReview);
+      } else {
+        const errMsg =
+          'message' in res && res.message
+            ? res.message
+            : 'error' in res && res.error
+              ? res.error
+              : 'Ошибка при проверке работы.';
+        setSubCheckErrorMap((prev) => ({
+          ...prev,
+          [sub.id]: errMsg,
+        }));
+      }
+    } catch (err) {
+      setSubCheckErrorMap((prev) => ({
+        ...prev,
+        [sub.id]:
+          err instanceof Error ? err.message : 'Ошибка при проверке работы.',
+      }));
+    } finally {
+      setCheckingSubId(null);
+    }
   };
 
   const handleGradeLabSubmission = async (sub: LabSubmission, grade: GradeValue) => {
@@ -1367,13 +1641,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="max-w-[1400px] mx-auto text-xs text-[#EBD7B7] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-[#E5A454]">
-                Полные правила Firestore для работы без GitHub-авторизации студентов (идеи уроков, колесо, сдача лаб, пароли, тесты):
+                Защищённые правила Firestore: оценки, ведомость, тесты после сдачи и пароли редактирует ТОЛЬКО преподаватель (isAdmin)
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  const snippet = `rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /godot_test_sessions/{docId} { allow read, write: if true; }\n    match /godot_test_violations/{docId} { allow read, write: if true; }\n    match /godot_test_config/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }\n    match /godot_student_accounts/{docId} { allow read, write: if true; }\n    match /godot_password_reset_requests/{docId} { allow read, write: if true; }\n    match /godot_lab_submissions/{docId} { allow read, write: if true; }\n    match /godot_bonus_submissions/{docId} { allow read, write: if true; }\n    match /godot_wheel_spins/{docId} { allow read, write: if true; }\n    match /godot_wheel_limits/{docId} { allow read, write: if true; }\n    match /godot_wheel_time_probe/{docId} { allow read, write: if true; }\n    match /feedback-godot/{docId} { allow read, write: if true; }\n    match /submissions-godot/{docId} { allow read, write: if true; }\n    match /system/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }\n  }\n}`;
-                  navigator.clipboard.writeText(snippet).then(() => {
+                  navigator.clipboard.writeText(HARDENED_FIRESTORE_RULES).then(() => {
                     setRulesCopied(true);
                     window.setTimeout(() => setRulesCopied(false), 2000);
                   });
@@ -1381,26 +1654,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded border border-[#E5A454]/60 bg-[#2A2115] text-[#F3D3A7] hover:bg-[#382C1B] cursor-pointer"
               >
                 {rulesCopied ? <Check className="w-3.5 h-3.5 text-[#9ED164]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{rulesCopied ? 'Скопировано' : 'Копировать правила'}</span>
+                <span>{rulesCopied ? 'Скопировано' : 'Копировать защищённые правила'}</span>
               </button>
             </div>
             <p>
-              Откройте Firebase Console → Firestore Database → Rules и убедитесь, что для студенческих коллекций не стоит требование <code className="text-[#9ED164]">request.auth != null</code> (так как студенты теперь входят по группе, ФИО и паролю):
+              Откройте Firebase Console → Firestore Database → Rules, вставьте эти правила и нажмите <strong className="text-white">Publish</strong>. Даже зная публичный ключ проекта, студенты не смогут менять оценки, перезаписывать завершённые тесты, сбрасывать лимиты колеса или чужие пароли — но смогут сдавать работы, проходить тесты, отправлять идеи и заявки на сброс.
             </p>
-            <pre className="bg-[#0F141A] p-3 rounded border border-[#344656] font-mono text-[11px] overflow-x-auto text-[#CBEF9C]">
-{`match /godot_test_sessions/{docId} { allow read, write: if true; }
-match /godot_test_violations/{docId} { allow read, write: if true; }
-match /godot_test_config/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }
-match /godot_student_accounts/{docId} { allow read, write: if true; }
-match /godot_password_reset_requests/{docId} { allow read, write: if true; }
-match /godot_lab_submissions/{docId} { allow read, write: if true; }
-match /godot_bonus_submissions/{docId} { allow read, write: if true; }
-match /godot_wheel_spins/{docId} { allow read, write: if true; }
-match /godot_wheel_limits/{docId} { allow read, write: if true; }
-match /godot_wheel_time_probe/{docId} { allow read, write: if true; }
-match /feedback-godot/{docId} { allow read, write: if true; }
-match /submissions-godot/{docId} { allow read, write: if true; }
-match /system/{docId} { allow read: if true; allow write: if request.auth != null && request.auth.uid == "A4x3C68w2tSp65CplZgxEflCeVh1"; }`}
+            <pre className="bg-[#0F141A] p-3 rounded border border-[#344656] font-mono text-[11px] overflow-x-auto max-h-72 text-[#CBEF9C]">
+              {HARDENED_FIRESTORE_RULES}
             </pre>
           </div>
         </div>
@@ -2148,7 +2409,7 @@ match /system/{docId} { allow read: if true; allow write: if request.auth != nul
                 </div>
               </div>
 
-              <div className="divide-y divide-[#202B24] max-h-[340px] overflow-y-auto">
+              <div className="divide-y divide-[#202B24] max-h-[540px] overflow-y-auto">
                 {visibleLabSubmissions.length === 0 ? (
                   <div className="p-6 text-center text-xs text-[#8EA0B0]">
                     {submissionFilter === 'pending'
@@ -2160,89 +2421,137 @@ match /system/{docId} { allow read: if true; allow write: if request.auth != nul
                 ) : (
                   visibleLabSubmissions.map((sub) => {
                     const authors = getSubmissionAuthors(sub);
+                    const hasHttpLink = /^https?:\/\//i.test(sub.submissionUrl || '');
+                    const isCheckingThis = checkingSubId === sub.id;
+                    const checkErr = subCheckErrorMap[sub.id];
                     return (
                     <div
                       key={sub.id}
-                      className="px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                      className="px-5 py-3.5 space-y-2.5 text-xs"
                     >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-white">
-                            {authors.join(' + ')}
-                          </span>
-                          <span className="font-mono text-[#8EA0B0]">{sub.group}</span>
-                          <span className="px-2 py-0.5 rounded bg-[#1E2B23] border border-[#45634D] text-[#CBEF9C] font-mono">
-                            {sub.workLabel}
-                          </span>
-                          {authors.length === 2 && (
-                            <span className="px-2 py-0.5 rounded bg-[#1B2531] border border-[#38597C] text-[#9ED3FF] font-mono">
-                              Вдвоём
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-white">
+                              {authors.join(' + ')}
                             </span>
-                          )}
-                          {sub.status === 'graded' && sub.assignedGrade && (
-                            <span className="px-2 py-0.5 rounded bg-[#213124] border border-[#5D8247] text-[#9ED164] font-mono font-bold">
-                              Оценка: {formatGradeValue(sub.assignedGrade)}
+                            <span className="font-mono text-[#8EA0B0]">{sub.group}</span>
+                            <span className="px-2 py-0.5 rounded bg-[#1E2B23] border border-[#45634D] text-[#CBEF9C] font-mono">
+                              {sub.workLabel}
                             </span>
-                          )}
-                          {sub.status === 'returned' && (
-                            <span className="px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[#FFB8BE] font-mono">
-                              На доработке
-                            </span>
+                            {authors.length === 2 && (
+                              <span className="px-2 py-0.5 rounded bg-[#1B2531] border border-[#38597C] text-[#9ED3FF] font-mono">
+                                Вдвоём
+                              </span>
+                            )}
+                            {sub.status === 'graded' && sub.assignedGrade && (
+                              <span className="px-2 py-0.5 rounded bg-[#213124] border border-[#5D8247] text-[#9ED164] font-mono font-bold">
+                                Оценка: {formatGradeValue(sub.assignedGrade)}
+                              </span>
+                            )}
+                            {sub.status === 'returned' && (
+                              <span className="px-2 py-0.5 rounded bg-[#2D181B] border border-[#7D3A42] text-[#FFB8BE] font-mono">
+                                На доработке
+                              </span>
+                            )}
+                            {sub.aiReview && (
+                              <span
+                                className={`px-2 py-0.5 rounded border font-mono tabular-nums ${
+                                  sub.aiReview.aiVerdict === 'likely_ai'
+                                    ? 'bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                    : sub.aiReview.aiVerdict === 'assisted'
+                                      ? 'bg-[#251E15] border-[#78572D] text-[#F3D3A7]'
+                                      : 'bg-[#1D2D21] border-[#4E7A45] text-[#CBEF9C]'
+                                }`}
+                              >
+                                ~{sub.aiReview.preliminaryGrade} · ИИ {sub.aiReview.aiLikelihoodPercent}%
+                              </span>
+                            )}
+                          </div>
+                          {hasHttpLink ? (
+                            <a
+                              href={sub.submissionUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-block font-mono text-[#7CC4FA] hover:underline break-all"
+                            >
+                              {sub.submissionUrl}
+                            </a>
+                          ) : (sub.archiveFileName || sub.submissionUrl) ? (
+                            <div className="font-mono text-[#9ED3FF]">
+                              Архив: {sub.archiveFileName || sub.submissionUrl.replace(/^archive:\/\//i, '')}
+                            </div>
+                          ) : null}
+                          {sub.note && <div className="text-[#9FB0C0]">Комментарий: {sub.note}</div>}
+                          {sub.teacherComment && sub.status === 'returned' && (
+                            <div className="text-[#FFB8BE]">Замечание: {sub.teacherComment}</div>
                           )}
                         </div>
-                        {sub.submissionUrl && (
-                          <a
-                            href={sub.submissionUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-block font-mono text-[#7CC4FA] hover:underline break-all"
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {hasHttpLink && (
+                            <button
+                              type="button"
+                              disabled={isCheckingThis}
+                              onClick={() => void handleRunTeacherSubPrecheck(sub)}
+                              title="Проверить сцены и код проекта через ИИ"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[#396187] bg-[#172634] text-[#9ED3FF] hover:border-[#7CC4FA] transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              {isCheckingThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                              )}
+                              <span>{sub.aiReview ? 'Перепроверить' : 'ИИ-проверка'}</span>
+                            </button>
+                          )}
+                          {([5, 4, 3, 'pass'] as const).map((g) => (
+                            <button
+                              key={String(g)}
+                              type="button"
+                              onClick={() => void handleGradeLabSubmission(sub, g)}
+                              className="px-2.5 py-1.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C] font-mono font-bold hover:bg-[#9ED164] hover:text-[#111912] transition-colors cursor-pointer"
+                            >
+                              {g === 'pass' ? 'Зч' : g}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (returningSubId === sub.id) {
+                                setReturningSubId(null);
+                              } else {
+                                setReturningSubId(sub.id);
+                                setReturnComment(sub.teacherComment || '');
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded border border-[#7D3A42] bg-[#2D181B] text-[#FFB8BE] hover:bg-[#3B2125] cursor-pointer"
                           >
-                            {sub.submissionUrl}
-                          </a>
-                        )}
-                        {sub.note && <div className="text-[#9FB0C0]">Комментарий: {sub.note}</div>}
-                        {sub.teacherComment && sub.status === 'returned' && (
-                          <div className="text-[#FFB8BE]">Замечание: {sub.teacherComment}</div>
-                        )}
+                            Доработка
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void deleteLabSubmission(sub.id)}
+                            title="Удалить заявку"
+                            className="p-1.5 rounded border border-[#2C3A32] text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        {([5, 4, 3, 'pass'] as const).map((g) => (
-                          <button
-                            key={String(g)}
-                            type="button"
-                            onClick={() => void handleGradeLabSubmission(sub, g)}
-                            className="px-2.5 py-1.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C] font-mono font-bold hover:bg-[#9ED164] hover:text-[#111912] transition-colors cursor-pointer"
-                          >
-                            {g === 'pass' ? 'Зч' : g}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (returningSubId === sub.id) {
-                              setReturningSubId(null);
-                            } else {
-                              setReturningSubId(sub.id);
-                              setReturnComment(sub.teacherComment || '');
-                            }
-                          }}
-                          className="px-2.5 py-1.5 rounded border border-[#7D3A42] bg-[#2D181B] text-[#FFB8BE] hover:bg-[#3B2125] cursor-pointer"
-                        >
-                          Доработка
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void deleteLabSubmission(sub.id)}
-                          title="Удалить заявку"
-                          className="p-1.5 rounded border border-[#2C3A32] text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {checkErr && (
+                        <div className="p-2.5 rounded border border-[#E5A454]/50 bg-[#251E15] text-[#F3D3A7]">
+                          {checkErr}
+                        </div>
+                      )}
+
+                      {sub.aiReview && (
+                        <LabAiReviewCard review={sub.aiReview} compact />
+                      )}
 
                       {returningSubId === sub.id && (
-                        <div className="w-full lg:w-auto flex items-center gap-2 pt-2 lg:pt-0">
+                        <div className="w-full flex items-center gap-2 pt-1">
                           <input
                             type="text"
                             value={returnComment}
@@ -4020,16 +4329,30 @@ match /system/{docId} { allow read: if true; allow write: if request.auth != nul
                 {currentExistingSub?.submissionUrl && (
                   <div className="p-2.5 rounded border border-[#24303C] bg-[#11171D] space-y-1">
                     <div className="text-[11px] font-mono text-[#8EA0B0]">
-                      Отправленная ссылка ({getSubmissionAuthors(currentExistingSub).join(' + ')}):
+                      Отправленная работа ({getSubmissionAuthors(currentExistingSub).join(' + ')}):
                     </div>
-                    <a
-                      href={currentExistingSub.submissionUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-[#7CC4FA] font-mono break-all hover:underline"
-                    >
-                      {currentExistingSub.submissionUrl}
-                    </a>
+                    {/^https?:\/\//i.test(currentExistingSub.submissionUrl) ? (
+                      <a
+                        href={currentExistingSub.submissionUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#7CC4FA] font-mono break-all hover:underline"
+                      >
+                        {currentExistingSub.submissionUrl}
+                      </a>
+                    ) : (
+                      <div className="text-[#9ED3FF] font-mono">
+                        Архив:{' '}
+                        {currentExistingSub.archiveFileName ||
+                          currentExistingSub.submissionUrl.replace(/^archive:\/\//i, '')}
+                      </div>
+                    )}
+                    {currentExistingSub.aiReview && (
+                      <div className="text-[11px] font-mono text-[#E5A454] pt-0.5">
+                        ИИ-проверка: ~{currentExistingSub.aiReview.preliminaryGrade} · риск ИИ{' '}
+                        {currentExistingSub.aiReview.aiLikelihoodPercent}%
+                      </div>
+                    )}
                   </div>
                 )}
 
