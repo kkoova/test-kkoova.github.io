@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { db } from '../firebase';
+import { runBrowserLocalPrecheck } from './browserGodotInspector';
 import type { GradeValue } from './telemetryService';
 
 export interface Mission {
@@ -166,6 +167,7 @@ export type GigaChatScope = 'GIGACHAT_API_PERS' | 'GIGACHAT_API_B2B' | 'GIGACHAT
 
 export interface AiPrecheckSettings {
   provider: AiProviderType;
+  backendBaseUrl: string;
   gigachatScope: GigaChatScope;
   gigachatModel: string;
   compatPreset: AiCompatPreset;
@@ -177,6 +179,7 @@ export interface AiPrecheckSettings {
 }
 
 export interface ServerAiKeyStatus {
+  serverReachable: boolean;
   gemini: boolean;
   gigachat: boolean;
   openaiCompat: boolean;
@@ -184,6 +187,7 @@ export interface ServerAiKeyStatus {
 
 export const DEFAULT_AI_PRECHECK_SETTINGS: AiPrecheckSettings = {
   provider: 'gemini',
+  backendBaseUrl: '',
   gigachatScope: 'GIGACHAT_API_PERS',
   gigachatModel: 'GigaChat',
   compatPreset: 'groq',
@@ -193,6 +197,23 @@ export const DEFAULT_AI_PRECHECK_SETTINGS: AiPrecheckSettings = {
   customTeacherCriteria: '',
   updatedAtMs: 0,
 };
+
+export function normalizeBackendBaseUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (!isHttps && !isLocalHttp) return '';
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
+}
 
 function normalizeAiSettings(raw: unknown): AiPrecheckSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -220,6 +241,7 @@ function normalizeAiSettings(raw: unknown): AiPrecheckSettings {
 
   return {
     provider,
+    backendBaseUrl: normalizeBackendBaseUrl(obj.backendBaseUrl),
     gigachatScope,
     gigachatModel:
       typeof obj.gigachatModel === 'string' && obj.gigachatModel.trim()
@@ -317,17 +339,34 @@ export async function saveAiSettings(settings: AiPrecheckSettings): Promise<AiPr
   return normalized;
 }
 
-export async function fetchServerAiKeyStatus(): Promise<ServerAiKeyStatus> {
-  const res = await fetch('/api/health', { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error('Сервер проверки недоступен.');
+export async function fetchServerAiKeyStatus(
+  backendBaseUrl?: string
+): Promise<ServerAiKeyStatus> {
+  const base = normalizeBackendBaseUrl(backendBaseUrl);
+  const endpoint = base ? `${base}/api/health` : '/api/health';
+  try {
+    const res = await fetch(endpoint, { cache: 'no-store' });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !ct.includes('application/json')) {
+      return { serverReachable: false, gemini: false, gigachat: false, openaiCompat: false };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      keys?: Partial<ServerAiKeyStatus>;
+      aiConfigured?: boolean;
+    };
+    if (!data?.ok) {
+      return { serverReachable: false, gemini: false, gigachat: false, openaiCompat: false };
+    }
+    return {
+      serverReachable: true,
+      gemini: Boolean(data?.keys?.gemini ?? data?.aiConfigured),
+      gigachat: Boolean(data?.keys?.gigachat),
+      openaiCompat: Boolean(data?.keys?.openaiCompat),
+    };
+  } catch {
+    return { serverReachable: false, gemini: false, gigachat: false, openaiCompat: false };
   }
-  const data = (await res.json()) as { keys?: Partial<ServerAiKeyStatus>; aiConfigured?: boolean };
-  return {
-    gemini: Boolean(data?.keys?.gemini ?? data?.aiConfigured),
-    gigachat: Boolean(data?.keys?.gigachat),
-    openaiCompat: Boolean(data?.keys?.openaiCompat),
-  };
 }
 
 const COURSE_CHANNEL_NAME = 'mobile_godot_course_sync_v1';
@@ -800,38 +839,77 @@ export async function runLabPrecheck(params: {
   submissionUrl?: string;
   archiveFile?: File | null;
 }): Promise<LabPrecheckResponse> {
+  const settings = readLocalAiSettings();
+
+  if (params.archiveFile && params.archiveFile.size > 20 * 1024 * 1024) {
+    return {
+      ok: false,
+      rejected: true,
+      code: 'ARCHIVE_ERROR',
+      message: 'Размер файла превышает 20 МБ.',
+      details:
+        'Удалите скрытую папку .godot внутри проекта перед упаковкой в .zip — она содержит кэш и весит десятки мегабайт.',
+    };
+  }
+
+  if (settings.provider === 'static_only') {
+    return runBrowserLocalPrecheck({
+      ...params,
+      settings,
+    });
+  }
+
   let archiveBase64: string | undefined;
   let archiveFileName: string | undefined;
-
   if (params.archiveFile) {
-    if (params.archiveFile.size > 20 * 1024 * 1024) {
-      return {
-        ok: false,
-        rejected: true,
-        code: 'ARCHIVE_ERROR',
-        message: 'Размер файла превышает 20 МБ.',
-        details:
-          'Удалите скрытую папку .godot внутри проекта перед упаковкой в .zip — она содержит кэш и весит десятки мегабайт.',
-      };
-    }
     archiveFileName = params.archiveFile.name;
     archiveBase64 = await fileToBase64(params.archiveFile);
   }
 
-  const res = await fetch('/api/lab-precheck', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      workKey: params.workKey,
-      workLabel: params.workLabel,
-      submissionUrl: params.submissionUrl?.trim() || '',
-      archiveBase64,
-      archiveFileName,
-    }),
-  });
+  const base = normalizeBackendBaseUrl(settings.backendBaseUrl);
+  const endpoint = base ? `${base}/api/lab-precheck` : '/api/lab-precheck';
 
-  const data = (await res.json()) as LabPrecheckResponse;
-  return data;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workKey: params.workKey,
+        workLabel: params.workLabel,
+        submissionUrl: params.submissionUrl?.trim() || '',
+        archiveBase64,
+        archiveFileName,
+      }),
+    });
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    // On static hosts (like github.io), /api/lab-precheck returns 404/405 HTML page.
+    if (res.status === 404 || res.status === 405 || !ct.includes('application/json')) {
+      return runBrowserLocalPrecheck({
+        ...params,
+        settings,
+        fallbackNote:
+          'Сервер ИИ не подключён (статический хостинг без backend-прокси) — выполнена локальная структурная проверка сцен .tscn, скриптов .gd и эвристики прямо в браузере.',
+      });
+    }
+
+    const data = (await res.json()) as LabPrecheckResponse;
+    return data;
+  } catch {
+    if (!base) {
+      return runBrowserLocalPrecheck({
+        ...params,
+        settings,
+        fallbackNote:
+          'Сервер ИИ недоступен — выполнена локальная структурная проверка проекта прямо в браузере.',
+      });
+    }
+    return {
+      ok: false,
+      rejected: false,
+      error: `Не удалось подключиться к серверу проверки (${base}). Проверьте URL сервера в админке или переключите режим на «Локально без ИИ».`,
+    };
+  }
 }
 
 export function getSubmissionAuthors(

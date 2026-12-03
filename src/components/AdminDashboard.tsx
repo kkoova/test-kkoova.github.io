@@ -439,13 +439,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAiDraft(aiSettings);
   }, [aiSettings]);
 
-  const refreshServerKeys = async () => {
+  const refreshServerKeys = async (overrideUrl?: string) => {
     setLoadingKeyStatus(true);
     try {
-      const status = await fetchServerAiKeyStatus();
+      const status = await fetchServerAiKeyStatus(
+        overrideUrl !== undefined ? overrideUrl : aiDraft.backendBaseUrl
+      );
       setServerKeyStatus(status);
     } catch {
-      setServerKeyStatus(null);
+      setServerKeyStatus({
+        serverReachable: false,
+        gemini: false,
+        gigachat: false,
+        openaiCompat: false,
+      });
     } finally {
       setLoadingKeyStatus(false);
     }
@@ -453,16 +460,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (aiPanelOpen && !serverKeyStatus) {
-      void refreshServerKeys();
+      void refreshServerKeys(aiDraft.backendBaseUrl);
     }
   }, [aiPanelOpen, serverKeyStatus]);
 
   const handleSaveAiConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    const rawUrl = aiDraft.backendBaseUrl.trim();
+    if (
+      rawUrl &&
+      !rawUrl.startsWith('https://') &&
+      !rawUrl.startsWith('http://localhost') &&
+      !rawUrl.startsWith('http://127.0.0.1')
+    ) {
+      setAiSaveMsg('URL сервера должен начинаться с https:// (или оставьте поле пустым).');
+      return;
+    }
     setAiSaving(true);
     setAiSaveMsg(null);
     try {
-      await saveAiSettings(aiDraft);
+      const saved = await saveAiSettings(aiDraft);
+      setAiDraft(saved);
+      void refreshServerKeys(saved.backendBaseUrl);
       setAiSaveMsg('Способ подключения и параметры проверки сохранены в БД.');
     } catch {
       setAiSaveMsg('Сохранено локально (проверьте права записи Firestore).');
@@ -2502,51 +2521,87 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <span>Настройка способа проверки и провайдера ИИ (сохраняется в БД)</span>
                       </div>
                       <p className="text-[#9FB0C0] max-w-2xl leading-relaxed">
-                        Выбор провайдера, модель, строгость и режим проверки хранятся в Firestore и применяются сразу. Сами секретные ключи нельзя хранить в клиентской БД (чтобы студенты не увидели их в браузере), поэтому они подключаются на сервере через Settings → Secrets.
+                        На статическом хостинге (например, <span className="font-mono text-white">github.io</span>) нет Node-сервера и <span className="font-mono text-white">Secrets</span> — поэтому проверка архивов <span className="font-mono text-white">.zip</span> и публичного GitHub автоматически работает прямо в браузере (анализ <span className="font-mono text-white">.tscn</span>, <span className="font-mono text-white">.gd</span> и эвристики ИИ). Чтобы подключить ИИ-модель (Gemini, GigaChat, Groq), разверните сервер-прокси с переменными окружения (Render / Cloudflare Worker / Cloud Run) и вставьте ниже его <span className="font-mono text-white">https://</span> адрес.
                       </p>
                     </div>
 
                     <button
                       type="button"
                       disabled={loadingKeyStatus}
-                      onClick={() => void refreshServerKeys()}
+                      onClick={() => void refreshServerKeys(aiDraft.backendBaseUrl)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#344656] bg-[#161E27] text-[#D7E0E8] hover:border-[#9ED164] cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${loadingKeyStatus ? 'animate-spin' : ''}`} />
-                      <span>Проверить ключи сервера</span>
+                      <span>Проверить сервер</span>
                     </button>
                   </div>
 
-                  {/* Read-only server secret status chips */}
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                    <span className="text-[#8EA0B0]">Секреты на сервере:</span>
-                    <span
-                      className={`px-2 py-0.5 rounded border ${
-                        serverKeyStatus?.gemini
-                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
-                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
-                      }`}
-                    >
-                      GEMINI_API_KEY: {serverKeyStatus ? (serverKeyStatus.gemini ? 'задан' : 'не задан') : '…'}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded border ${
-                        serverKeyStatus?.gigachat
-                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
-                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
-                      }`}
-                    >
-                      GIGACHAT_AUTH_KEY: {serverKeyStatus ? (serverKeyStatus.gigachat ? 'задан' : 'не задан') : '…'}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded border ${
-                        serverKeyStatus?.openaiCompat
-                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
-                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
-                      }`}
-                    >
-                      AI_COMPAT_API_KEY: {serverKeyStatus ? (serverKeyStatus.openaiCompat ? 'задан' : 'не задан') : '…'}
-                    </span>
+                  {/* External backend URL + Read-only server secret status */}
+                  <div className="p-3 rounded-lg border border-[#24303C] bg-[#141B22] space-y-2.5">
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                      <div className="md:col-span-8">
+                        <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                          URL сервера проверки с секретами (для github.io, опционально)
+                        </label>
+                        <input
+                          type="url"
+                          value={aiDraft.backendBaseUrl}
+                          onChange={(e) =>
+                            setAiDraft({ ...aiDraft, backendBaseUrl: e.target.value })
+                          }
+                          placeholder="Оставьте пустым для локальной проверки в браузере или укажите https://your-server.onrender.com"
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                        />
+                      </div>
+                      <div className="md:col-span-4 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        <span
+                          className={`px-2 py-1 rounded border ${
+                            serverKeyStatus?.serverReachable
+                              ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                              : 'border-[#78572D] bg-[#251E15] text-[#F3D3A7]'
+                          }`}
+                        >
+                          {serverKeyStatus
+                            ? serverKeyStatus.serverReachable
+                              ? 'Сервер ИИ: на связи'
+                              : 'Статический сайт (работает браузерная проверка)'
+                            : 'Проверка связи…'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {serverKeyStatus?.serverReachable && (
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="text-[#8EA0B0]">Секреты на сервере:</span>
+                        <span
+                          className={`px-2 py-0.5 rounded border ${
+                            serverKeyStatus.gemini
+                              ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                              : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                          }`}
+                        >
+                          GEMINI_API_KEY: {serverKeyStatus.gemini ? 'задан' : 'не задан'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border ${
+                            serverKeyStatus.gigachat
+                              ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                              : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                          }`}
+                        >
+                          GIGACHAT_AUTH_KEY: {serverKeyStatus.gigachat ? 'задан' : 'не задан'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border ${
+                            serverKeyStatus.openaiCompat
+                              ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                              : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                          }`}
+                        >
+                          AI_COMPAT_API_KEY: {serverKeyStatus.openaiCompat ? 'задан' : 'не задан'}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* Provider selector cards */}

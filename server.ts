@@ -713,6 +713,17 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '30mb' }));
 
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     const keys = {
       gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
