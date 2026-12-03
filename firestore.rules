@@ -228,6 +228,73 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    // 11. Посещаемость на парах:
+    // Сессии переклички (открытие, продление, закрытие, удаление) — создаёт и меняет ТОЛЬКО преподаватель.
+    // Открытый код пары и IP аудитории хранятся отдельно в godot_attendance_secrets (доступ ТОЛЬКО преподавателю).
+    function isValidAttId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 240 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStudentAttendanceRecord(recordId) {
+      let data = request.resource.data;
+      let sessPath = /databases/$(database)/documents/godot_attendance_sessions/$(data.sessionId);
+      return isValidAttId(recordId) &&
+        data.keys().hasAll([
+          'id', 'sessionId', 'group', 'primaryStudent', 'students',
+          'status', 'source', 'checkedAtMs', 'deviceType', 'codeVerified', 'ipMatched'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'group', 'primaryStudent', 'partnerStudent', 'students',
+          'status', 'source', 'checkedAtMs', 'deviceType', 'codeVerified', 'ipMatched'
+        ]) &&
+        data.id == recordId &&
+        validStr(data.sessionId, 4, 120) &&
+        validStr(data.group, 1, 80) &&
+        validStr(data.primaryStudent, 1, 160) &&
+        (!('partnerStudent' in data) || data.partnerStudent == null || (
+          validStr(data.partnerStudent, 1, 160) &&
+          data.partnerStudent != data.primaryStudent
+        )) &&
+        data.students is list &&
+        data.students.size() >= 1 &&
+        data.students.size() <= 2 &&
+        data.students[0] is string &&
+        data.students[0] == data.primaryStudent &&
+        (
+          data.students.size() == 1 ||
+          (data.students[1] is string &&
+           data.students[1] != data.primaryStudent &&
+           validStr(data.students[1], 1, 160))
+        ) &&
+        data.source == 'student_pc' &&
+        data.status in ['present', 'late'] &&
+        data.deviceType == 'desktop' &&
+        data.codeVerified is bool &&
+        data.ipMatched is bool &&
+        data.checkedAtMs is int &&
+        exists(sessPath) &&
+        get(sessPath).data.status == 'active' &&
+        get(sessPath).data.group == data.group &&
+        request.time.toMillis() <= get(sessPath).data.endsAtMs + 60000 &&
+        (!get(sessPath).data.requireCode || data.codeVerified == true) &&
+        (!get(sessPath).data.restrictToCollegeIp || data.ipMatched == true);
+    }
+
+    match /godot_attendance_sessions/{sessionId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /godot_attendance_secrets/{sessionId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /godot_attendance_records/{recordId} {
+      allow read: if true;
+      allow create: if isAdmin() || isValidStudentAttendanceRecord(recordId);
+      allow update, delete: if isAdmin();
+    }
+
     // Запретить всё остальное по умолчанию
     match /{document=**} {
       allow read, write: if false;

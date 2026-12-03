@@ -100,6 +100,20 @@ import {
 import { QuestionEditorModal } from './QuestionEditorModal';
 import { MissionEditorPanel } from './MissionEditorPanel';
 import { LabAiReviewCard } from './LabPrecheckPanel';
+import {
+  applyLiveAttendanceToGradebook,
+  AttendanceRecord,
+  AttendanceSecret,
+  AttendanceSession,
+  AttendanceStatus,
+  closeAttendanceSession,
+  computeGroupAttendanceSummary,
+  deleteAttendanceSession,
+  extendAttendanceSession,
+  isAttendanceSessionFinished,
+  setStudentAttendanceOverride,
+  startAttendanceSession,
+} from '../services/attendanceService';
 
 const MMIS_TRANSFERRED_STORAGE_KEY = 'godot_mmis_transferred_v1';
 
@@ -317,6 +331,70 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    function isValidAttId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 240 && id.matches('^[a-zA-Z0-9_\\\\-]+$');
+    }
+
+    function isValidStudentAttendanceRecord(recordId) {
+      let data = request.resource.data;
+      let sessPath = /databases/$(database)/documents/godot_attendance_sessions/$(data.sessionId);
+      return isValidAttId(recordId) &&
+        data.keys().hasAll([
+          'id', 'sessionId', 'group', 'primaryStudent', 'students',
+          'status', 'source', 'checkedAtMs', 'deviceType', 'codeVerified', 'ipMatched'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sessionId', 'group', 'primaryStudent', 'partnerStudent', 'students',
+          'status', 'source', 'checkedAtMs', 'deviceType', 'codeVerified', 'ipMatched'
+        ]) &&
+        data.id == recordId &&
+        validStr(data.sessionId, 4, 120) &&
+        validStr(data.group, 1, 80) &&
+        validStr(data.primaryStudent, 1, 160) &&
+        (!('partnerStudent' in data) || data.partnerStudent == null || (
+          validStr(data.partnerStudent, 1, 160) &&
+          data.partnerStudent != data.primaryStudent
+        )) &&
+        data.students is list &&
+        data.students.size() >= 1 &&
+        data.students.size() <= 2 &&
+        data.students[0] is string &&
+        data.students[0] == data.primaryStudent &&
+        (
+          data.students.size() == 1 ||
+          (data.students[1] is string &&
+           data.students[1] != data.primaryStudent &&
+           validStr(data.students[1], 1, 160))
+        ) &&
+        data.source == 'student_pc' &&
+        data.status in ['present', 'late'] &&
+        data.deviceType == 'desktop' &&
+        data.codeVerified is bool &&
+        data.ipMatched is bool &&
+        data.checkedAtMs is int &&
+        exists(sessPath) &&
+        get(sessPath).data.status == 'active' &&
+        get(sessPath).data.group == data.group &&
+        request.time.toMillis() <= get(sessPath).data.endsAtMs + 60000 &&
+        (!get(sessPath).data.requireCode || data.codeVerified == true) &&
+        (!get(sessPath).data.restrictToCollegeIp || data.ipMatched == true);
+    }
+
+    match /godot_attendance_sessions/{sessionId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /godot_attendance_secrets/{sessionId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /godot_attendance_records/{recordId} {
+      allow read: if true;
+      allow create: if isAdmin() || isValidStudentAttendanceRecord(recordId);
+      allow update, delete: if isAdmin();
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }
@@ -342,6 +420,10 @@ interface AdminDashboardProps {
   missions: Mission[];
   customDocs: Record<string, LessonData>;
   aiSettings: AiPrecheckSettings;
+  attendanceSessions: AttendanceSession[];
+  attendanceRecords: AttendanceRecord[];
+  attendanceSecrets: Record<string, AttendanceSecret>;
+  attNowMs: number;
   globalTimer: GlobalTimerState | null;
   adminLabel: string;
   onGradebookChange: (next: GradebookConfig) => void;
@@ -370,6 +452,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   missions,
   customDocs,
   aiSettings,
+  attendanceSessions = [],
+  attendanceRecords = [],
+  attendanceSecrets = {},
+  attNowMs,
   globalTimer,
   adminLabel,
   onGradebookChange,
@@ -386,13 +472,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedSession, setSelectedSession] = useState<StudentSession | null>(null);
 
-  // Roster state
+  // Roster & Attendance state
   const [newGroupName, setNewGroupName] = useState('');
   const [selectedRosterGroupId, setSelectedRosterGroupId] = useState<string>(roster[0]?.id || '');
+  const [rosterSubTab, setRosterSubTab] = useState<'attendance' | 'students'>('attendance');
   const [bulkStudentsText, setBulkStudentsText] = useState('');
   const [rosterSaveMsg, setRosterSaveMsg] = useState<string | null>(null);
   const [showRulesHelp, setShowRulesHelp] = useState(false);
   const [rulesCopied, setRulesCopied] = useState(false);
+
+  const [attTitle, setAttTitle] = useState('');
+  const [attDurationMin, setAttDurationMin] = useState<number>(90);
+  const [attRequireCode, setAttRequireCode] = useState<boolean>(true);
+  const [attRestrictIp, setAttRestrictIp] = useState<boolean>(true);
+  const [attActionLoading, setAttActionLoading] = useState<boolean>(false);
+  const [attMsg, setAttMsg] = useState<string | null>(null);
+  const [confirmDeleteAttId, setConfirmDeleteAttId] = useState<string | null>(null);
 
   // Global timer form
   const [timerMinutes, setTimerMinutes] = useState<number>(15);
@@ -1498,6 +1593,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         : g
     );
     await persistRoster(next, `Студент «${studentName}» удалён.`);
+  };
+
+  const activeGroupAttendance = useMemo(() => {
+    if (!activeRosterGroup) return null;
+    return computeGroupAttendanceSummary({
+      groupName: activeRosterGroup.name,
+      students: activeRosterGroup.students,
+      sessions: attendanceSessions,
+      records: attendanceRecords,
+      nowMs: attNowMs,
+    });
+  }, [activeRosterGroup, attendanceSessions, attendanceRecords, attNowMs]);
+
+  const activeRunningAttSession = useMemo(() => {
+    if (!activeRosterGroup) return null;
+    return (
+      attendanceSessions.find(
+        (s) =>
+          s.group.trim() === activeRosterGroup.name.trim() &&
+          s.status === 'active' &&
+          attNowMs < s.endsAtMs
+      ) || null
+    );
+  }, [activeRosterGroup, attendanceSessions, attNowMs]);
+
+  const handleStartAttendance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeRosterGroup) return;
+    setAttActionLoading(true);
+    setAttMsg(null);
+    try {
+      const res = await startAttendanceSession({
+        group: activeRosterGroup.name,
+        title: attTitle,
+        durationMinutes: attDurationMin,
+        requireCode: attRequireCode,
+        restrictToCollegeIp: attRestrictIp,
+      });
+      setAttTitle('');
+      setAttMsg(
+        res.ipWarning
+          ? `Перекличка запущена (код: ${res.secret.checkCode}). ${res.ipWarning}`
+          : `Перекличка для «${activeRosterGroup.name}» запущена на ${attDurationMin} мин.`
+      );
+    } catch {
+      setAttMsg('Не удалось запустить перекличку в Firestore (проверьте правила доступа).');
+    } finally {
+      setAttActionLoading(false);
+    }
+  };
+
+  const handleSyncAttendanceToGradebook = async () => {
+    const nextGb = applyLiveAttendanceToGradebook(
+      gradebook,
+      roster,
+      attendanceSessions,
+      attendanceRecords,
+      attNowMs
+    );
+    await persistGradebook(nextGb);
+    setAttMsg('Процент посещаемости синхронизирован с ведомостью и картой студентов.');
+    window.setTimeout(() => setAttMsg(null), 4000);
   };
 
   const handleStartGlobalTimer = async (e: React.FormEvent) => {
@@ -3929,7 +4086,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <MissionEditorPanel missions={missions} customDocs={customDocs} />
         )}
 
-        {/* TAB 3: Roster Management */}
+        {/* TAB 3: Roster Management & Group Attendance */}
         {activeTab === 'roster' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-4 space-y-4">
@@ -3956,36 +4113,92 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </form>
 
-                <div className="space-y-2">
-                  {roster.map((g) => (
-                    <div
-                      key={g.id}
-                      onClick={() => setSelectedRosterGroupId(g.id)}
-                      className={`flex items-center justify-between px-3.5 py-2.5 rounded-lg border cursor-pointer transition-colors ${
-                        activeRosterGroup?.id === g.id
-                          ? 'bg-[#213124] border-[#9ED164] text-white'
-                          : 'bg-[#11171D] border-[#24303C] text-[#D7E0E8] hover:border-[#45586B]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold truncate">{g.name}</div>
-                        <div className="text-[11px] font-mono text-[#8EA0B0] tabular-nums">
-                          {g.students.length} студентов
+                <div className="space-y-2.5">
+                  {roster.map((g) => {
+                    const hasActiveAtt = attendanceSessions.some(
+                      (s) =>
+                        s.group.trim() === g.name.trim() &&
+                        s.status === 'active' &&
+                        attNowMs < s.endsAtMs
+                    );
+                    const isSelected = activeRosterGroup?.id === g.id;
+                    return (
+                      <div
+                        key={g.id}
+                        onClick={() => setSelectedRosterGroupId(g.id)}
+                        className={`p-3.5 rounded-lg border cursor-pointer transition-colors space-y-2.5 ${
+                          isSelected
+                            ? 'bg-[#213124] border-[#9ED164] text-white'
+                            : 'bg-[#11171D] border-[#24303C] text-[#D7E0E8] hover:border-[#45586B]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold truncate">{g.name}</span>
+                              {hasActiveAtt && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1B3322] border border-[#5D8247] text-[10px] font-mono text-[#9ED164]">
+                                  Идёт перекличка
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-[#8EA0B0] tabular-nums">
+                              {g.students.length} студентов
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteGroup(g.id);
+                            }}
+                            className="p-1.5 text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
+                            title="Удалить группу"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedRosterGroupId(g.id);
+                              setRosterSubTab('attendance');
+                            }}
+                            className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-semibold border cursor-pointer transition-colors ${
+                              hasActiveAtt
+                                ? 'bg-[#9ED164] border-[#9ED164] text-[#111912]'
+                                : isSelected && rosterSubTab === 'attendance'
+                                  ? 'bg-[#1D2D21] border-[#6EA24D] text-[#CBEF9C]'
+                                  : 'bg-[#161E27] border-[#2E3C49] text-[#CBEF9C] hover:border-[#9ED164]'
+                            }`}
+                          >
+                            <ClipboardCheck className="w-3.5 h-3.5" />
+                            <span>
+                              {hasActiveAtt ? 'Открыть перекличку' : 'Проверить посещаемость'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedRosterGroupId(g.id);
+                              setRosterSubTab('students');
+                            }}
+                            className={`px-2.5 py-1.5 rounded text-[11px] font-medium border cursor-pointer transition-colors ${
+                              isSelected && rosterSubTab === 'students'
+                                ? 'bg-[#1E2A36] border-[#7CC4FA] text-white'
+                                : 'bg-[#161E27] border-[#2E3C49] text-[#9FB0C0] hover:text-white'
+                            }`}
+                          >
+                            Состав
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteGroup(g.id);
-                        }}
-                        className="p-1.5 text-[#7C8D9C] hover:text-[#E06C75] cursor-pointer"
-                        title="Удалить группу"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -4048,85 +4261,523 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
 
               {activeRosterGroup ? (
-                <div className="p-5 rounded-xl border border-[#24303C] bg-[#161E27] space-y-5">
-                  <div className="flex items-center justify-between">
+                <div className="rounded-xl border border-[#24303C] bg-[#161E27] overflow-hidden">
+                  {/* Group Sub-Tabs */}
+                  <div className="px-5 py-4 border-b border-[#24303C] bg-[#131A22] flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-bold text-white">{activeRosterGroup.name}</h2>
                       <p className="text-xs text-[#8EA0B0]">
-                        Студенты этой группы отображаются в выпадающем списке перед началом теста.
+                        {rosterSubTab === 'attendance'
+                          ? 'Перекличка на паре (только ПК в колледже, 1 или +1 сосед) и журнал % посещаемости.'
+                          : 'Состав группы, добавление студентов и сброс паролей.'}
                       </p>
                     </div>
-                    <span className="font-mono text-xs text-[#9ED164] tabular-nums">
-                      Всего: {activeRosterGroup.students.length}
-                    </span>
+
+                    <div className="inline-flex p-1 rounded-lg bg-[#0F141A] border border-[#24303C]">
+                      <button
+                        type="button"
+                        onClick={() => setRosterSubTab('attendance')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                          rosterSubTab === 'attendance'
+                            ? 'bg-[#213124] text-[#CBEF9C]'
+                            : 'text-[#8EA0B0] hover:text-white'
+                        }`}
+                      >
+                        <ClipboardCheck className="w-3.5 h-3.5" />
+                        <span>Посещаемость</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRosterSubTab('students')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                          rosterSubTab === 'students'
+                            ? 'bg-[#1E2A36] text-white'
+                            : 'text-[#8EA0B0] hover:text-white'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        <span>Состав ({activeRosterGroup.students.length})</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <form onSubmit={handleAddStudentsBulk} className="space-y-2.5">
-                    <label className="block text-xs font-mono text-[#8EA0B0]">
-                      Добавить студентов (каждое имя с новой строки)
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={bulkStudentsText}
-                      onChange={(e) => setBulkStudentsText(e.target.value)}
-                      placeholder={'Иванов Иван\nПетрова Мария\nСидоров Алексей'}
-                      className="w-full bg-[#0F141A] border border-[#344656] rounded-lg px-3.5 py-2.5 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
-                    />
-                    <button
-                      type="submit"
-                      className="px-4 py-2 rounded-md bg-[#9ED164] text-[#111912] text-xs font-semibold hover:bg-[#B4E07F] cursor-pointer"
-                    >
-                      Добавить в группу
-                    </button>
-                  </form>
+                  {rosterSubTab === 'attendance' ? (
+                    <div className="p-5 space-y-5">
+                      {attMsg && (
+                        <div className="p-3 rounded-lg border border-[#5D8247] bg-[#213124] text-xs text-[#CBEF9C]">
+                          {attMsg}
+                        </div>
+                      )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 pt-2">
-                    {activeRosterGroup.students.map((st) => {
-                      const accId = makeStudentAccountId(activeRosterGroup.name, st);
-                      const isRegistered = Boolean(studentAccounts[accId]);
-                      return (
-                        <div
-                          key={st}
-                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#11171D] border border-[#24303C] text-xs"
+                      {/* Active Check-In Session Box OR Launch Form */}
+                      {activeRunningAttSession ? (
+                        (() => {
+                          const secret = attendanceSecrets[activeRunningAttSession.id];
+                          const remSec = Math.max(
+                            0,
+                            Math.floor((activeRunningAttSession.endsAtMs - attNowMs) / 1000)
+                          );
+                          const rm = Math.floor(remSec / 60);
+                          const rs = remSec % 60;
+                          const sessRecords = attendanceRecords.filter(
+                            (r) => r.sessionId === activeRunningAttSession.id && r.source === 'student_pc'
+                          );
+                          const checkedNames = activeRosterGroup.students.filter((st) => {
+                            const c = activeGroupAttendance?.byStudent[st]?.cells[activeRunningAttSession.id];
+                            return c?.status === 'present' || c?.status === 'late';
+                          });
+
+                          return (
+                            <div className="p-4 rounded-xl border border-[#5D8247] bg-[#131F16] space-y-4">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="px-2 py-0.5 rounded bg-[#213124] border border-[#5D8247] text-[11px] font-mono text-[#9ED164]">
+                                      Активна перекличка
+                                    </span>
+                                    <span className="font-mono text-xs text-[#9FB0C0] tabular-nums">
+                                      Осталось: {String(rm).padStart(2, '0')}:{String(rs).padStart(2, '0')}
+                                    </span>
+                                  </div>
+                                  <h3 className="text-sm font-bold text-white mt-1">
+                                    {activeRunningAttSession.title} · {activeRosterGroup.name}
+                                  </h3>
+                                  <div className="text-[11px] font-mono text-[#8EA0B0] mt-0.5">
+                                    Отметились: {checkedNames.length} из {activeRosterGroup.students.length}
+                                    {activeRunningAttSession.restrictToCollegeIp
+                                      ? ` · IP аудитории проверяется`
+                                      : ' · Без жёсткой привязки к IP'}
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void extendAttendanceSession(activeRunningAttSession, 15)
+                                    }
+                                    className="px-3 py-1.5 rounded-md border border-[#344656] bg-[#161E27] text-xs font-mono text-[#CBEF9C] hover:border-[#9ED164] cursor-pointer"
+                                  >
+                                    +15 мин
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void closeAttendanceSession(activeRunningAttSession)
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#E06C75] text-[#1A0D0F] text-xs font-bold hover:bg-[#EB838B] cursor-pointer"
+                                  >
+                                    <Square className="w-3 h-3" />
+                                    <span>Завершить пару (проставить Н)</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              {activeRunningAttSession.requireCode && (
+                                <div className="p-3.5 rounded-lg border border-[#324D3A] bg-[#0D1510] flex flex-wrap items-center justify-between gap-3">
+                                  <div>
+                                    <div className="text-[11px] font-mono text-[#8EA0B0]">
+                                      Код пары (продиктуйте или покажите на экране аудитории):
+                                    </div>
+                                    <div className="text-2xl font-mono font-bold tracking-[0.35em] text-[#CBEF9C] mt-0.5">
+                                      {secret?.checkCode || '••••'}
+                                    </div>
+                                  </div>
+                                  {secret?.checkCode && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(secret.checkCode);
+                                        setAttMsg(`Код ${secret.checkCode} скопирован.`);
+                                      }}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#344656] bg-[#161E27] text-xs text-[#D7E0E8] hover:border-[#9ED164] cursor-pointer"
+                                    >
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Копировать код</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              {sessRecords.length > 0 && (
+                                <div className="space-y-1.5">
+                                  <div className="text-[11px] font-mono text-[#8EA0B0]">
+                                    Отметки с ПК студентов в этой сессии:
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {sessRecords.map((rec) => (
+                                      <span
+                                        key={rec.id}
+                                        className="px-2.5 py-1 rounded border border-[#324D3A] bg-[#0F1812] text-[11px] font-mono text-[#CBEF9C]"
+                                      >
+                                        {rec.students.join(' + ')}
+                                        {rec.students.length > 1 ? ' (1 ПК)' : ''}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <form
+                          onSubmit={handleStartAttendance}
+                          className="p-4 rounded-xl border border-[#24303C] bg-[#11171D] space-y-3"
                         >
-                          <div className="min-w-0 flex items-center gap-1.5">
-                            {isRegistered && (
-                              <span title="Пароль задан" className="inline-flex shrink-0">
-                                <Lock className="w-3 h-3 text-[#9ED164]" />
-                              </span>
-                            )}
-                            <span className="truncate text-[#E6EDF3]">{st}</span>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs font-bold text-white flex items-center gap-2">
+                              <Clock className="w-4 h-4 text-[#9ED164]" />
+                              <span>Запустить проверку посещаемости на паре</span>
+                            </div>
+                            <span className="text-[11px] font-mono text-[#8EA0B0]">
+                              Опоздавшие смогут отметиться, пока идёт таймер
+                            </span>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {isRegistered && (
+
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                            <div className="md:col-span-5">
+                              <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                                Название / дата пары (опционально)
+                              </label>
+                              <input
+                                type="text"
+                                value={attTitle}
+                                onChange={(e) => setAttTitle(e.target.value)}
+                                placeholder={`Например: Пара №${(activeGroupAttendance?.groupSessions.length || 0) + 1}`}
+                                className="w-full bg-[#0F141A] border border-[#344656] rounded-md px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                              />
+                            </div>
+
+                            <div className="md:col-span-4">
+                              <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                                Время пары (минут)
+                              </label>
+                              <div className="flex items-center gap-1.5">
+                                {[15, 45, 90].map((m) => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setAttDurationMin(m)}
+                                    className={`px-2 py-2 rounded border text-[11px] font-mono cursor-pointer ${
+                                      attDurationMin === m
+                                        ? 'border-[#9ED164] bg-[#213124] text-[#CBEF9C]'
+                                        : 'border-[#344656] bg-[#0F141A] text-[#9FB0C0] hover:text-white'
+                                    }`}
+                                  >
+                                    {m}м
+                                  </button>
+                                ))}
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={240}
+                                  value={attDurationMin}
+                                  onChange={(e) =>
+                                    setAttDurationMin(
+                                      Math.max(5, Math.min(240, Number(e.target.value) || 90))
+                                    )
+                                  }
+                                  className="w-16 bg-[#0F141A] border border-[#344656] rounded px-2 py-2 text-xs font-mono text-white text-center focus:outline-none focus:border-[#9ED164]"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="md:col-span-3">
                               <button
-                                type="button"
-                                onClick={async () => {
-                                  await resetStudentAccountPassword(accId);
-                                  setRosterSaveMsg(
-                                    `Пароль для «${st}» сброшен — студент сможет задать новый при входе.`
-                                  );
-                                  window.setTimeout(() => setRosterSaveMsg(null), 4000);
-                                }}
-                                className="px-1.5 py-0.5 rounded border border-[#344656] text-[10px] font-mono text-[#E5A454] hover:border-[#E5A454] cursor-pointer"
-                                title="Сбросить пароль студента"
+                                type="submit"
+                                disabled={attActionLoading || activeRosterGroup.students.length === 0}
+                                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md bg-[#9ED164] text-[#111912] text-xs font-bold hover:bg-[#B4E07F] cursor-pointer disabled:opacity-50"
                               >
-                                Сброс пароля
+                                <ClipboardCheck className="w-4 h-4" />
+                                <span>{attActionLoading ? 'Запуск...' : 'Проверить'}</span>
                               </button>
-                            )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-[#9FB0C0]">
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={attRequireCode}
+                                onChange={(e) => setAttRequireCode(e.target.checked)}
+                                className="accent-[#9ED164]"
+                              />
+                              <span>Требовать 4-значный код пары с экрана</span>
+                            </label>
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={attRestrictIp}
+                                onChange={(e) => setAttRestrictIp(e.target.checked)}
+                                className="accent-[#9ED164]"
+                              />
+                              <span>Проверять сеть колледжа (IP вашего кабинета)</span>
+                            </label>
+                          </div>
+                        </form>
+                      )}
+
+                      {/* Attendance Matrix Table */}
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-xs font-bold text-white">
+                              Журнал посещаемости и расчёт % от общих пар (
+                              {activeGroupAttendance?.finishedSessionsCount || 0} завершённых пар)
+                            </h3>
+                            <p className="text-[11px] text-[#8EA0B0]">
+                              Клик по ячейке меняет отметку вручную: + (был) → Н (отсутствовал) → О (опоздал).
+                            </p>
+                          </div>
+                          {(activeGroupAttendance?.finishedSessionsCount || 0) > 0 && (
                             <button
                               type="button"
-                              onClick={() => handleRemoveStudent(activeRosterGroup.id, st)}
-                              className="text-[#7C8D9C] hover:text-[#E06C75] shrink-0 cursor-pointer"
-                              title="Удалить студента"
+                              onClick={() => void handleSyncAttendanceToGradebook()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#4E7A45] bg-[#1D2D21] text-xs font-medium text-[#CBEF9C] hover:bg-[#9ED164] hover:text-[#111912] transition-colors cursor-pointer"
                             >
-                              <X className="w-3.5 h-3.5" />
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Сохранить % в ведомость</span>
                             </button>
-                          </div>
+                          )}
                         </div>
-                      );
-                    })}
-                  </div>
+
+                        {activeRosterGroup.students.length === 0 ? (
+                          <div className="p-6 rounded-lg border border-[#24303C] bg-[#11171D] text-center text-xs text-[#8EA0B0]">
+                            В группе пока нет студентов. Добавьте список на вкладке «Состав».
+                          </div>
+                        ) : !activeGroupAttendance || activeGroupAttendance.groupSessions.length === 0 ? (
+                          <div className="p-6 rounded-lg border border-[#24303C] bg-[#11171D] text-center text-xs text-[#8EA0B0]">
+                            Проверок посещаемости для этой группы ещё не было. Нажмите «Проверить» выше, чтобы начать первую пару.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto rounded-lg border border-[#24303C] bg-[#11171D]">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead>
+                                <tr className="border-b border-[#24303C] bg-[#121820] text-[11px] font-mono text-[#8EA0B0]">
+                                  <th className="py-2.5 px-3 min-w-[170px] font-medium">Студент</th>
+                                  {activeGroupAttendance.groupSessions.map((sess) => {
+                                    const finished = isAttendanceSessionFinished(sess, attNowMs);
+                                    return (
+                                      <th
+                                        key={sess.id}
+                                        className="py-2 px-2 text-center min-w-[84px] font-medium"
+                                      >
+                                        <div className="flex flex-col items-center gap-0.5">
+                                          <span className="truncate max-w-[90px] text-white" title={sess.title}>
+                                            {sess.title}
+                                          </span>
+                                          <span className="text-[10px] text-[#7C8D9C]">
+                                            {new Date(sess.startedAtMs).toLocaleDateString('ru-RU', {
+                                              day: '2-digit',
+                                              month: '2-digit',
+                                            })}
+                                            {!finished ? ' · идёт' : ''}
+                                          </span>
+                                          {confirmDeleteAttId === sess.id ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setConfirmDeleteAttId(null);
+                                                void deleteAttendanceSession(sess.id, attendanceRecords);
+                                              }}
+                                              className="px-1.5 py-0.5 rounded bg-[#E06C75] text-[#1A0D0F] text-[10px] font-bold cursor-pointer"
+                                            >
+                                              Удалить?
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setConfirmDeleteAttId(sess.id);
+                                                window.setTimeout(
+                                                  () => setConfirmDeleteAttId(null),
+                                                  3500
+                                                );
+                                              }}
+                                              title="Удалить эту пару из журнала"
+                                              className="text-[#6C7E8E] hover:text-[#E06C75] cursor-pointer"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </th>
+                                    );
+                                  })}
+                                  <th className="py-2.5 px-3 text-right min-w-[125px] font-medium">
+                                    Посещаемость
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#1D2732]">
+                                {activeRosterGroup.students.map((st) => {
+                                  const stSum = activeGroupAttendance.byStudent[st];
+                                  const pct = stSum?.percentage ?? null;
+                                  const passThreshold =
+                                    pct !== null && pct >= gradebook.attendanceThreshold;
+
+                                  return (
+                                    <tr key={st} className="hover:bg-[#161F29]">
+                                      <td className="py-2 px-3 font-medium text-[#E6EDF3]">{st}</td>
+                                      {activeGroupAttendance.groupSessions.map((sess) => {
+                                        const cell = stSum?.cells[sess.id];
+                                        const status = cell?.status || 'waiting';
+                                        const nextStatus: AttendanceStatus =
+                                          status === 'present'
+                                            ? 'absent'
+                                            : status === 'absent'
+                                              ? 'late'
+                                              : 'present';
+
+                                        const badgeCls =
+                                          status === 'present'
+                                            ? 'bg-[#1D2D21] border-[#4E7A45] text-[#CBEF9C]'
+                                            : status === 'late'
+                                              ? 'bg-[#261E14] border-[#78572D] text-[#F3D3A7]'
+                                              : status === 'absent'
+                                                ? 'bg-[#2D181B] border-[#7D3A42] text-[#FFB8BE]'
+                                                : 'bg-[#151D25] border-[#2A3744] text-[#7C8D9C]';
+
+                                        const label =
+                                          status === 'present'
+                                            ? '+'
+                                            : status === 'late'
+                                              ? 'О'
+                                              : status === 'absent'
+                                                ? 'Н'
+                                                : '⏳';
+
+                                        return (
+                                          <td key={sess.id} className="py-2 px-2 text-center">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void setStudentAttendanceOverride({
+                                                  sessionId: sess.id,
+                                                  group: activeRosterGroup.name,
+                                                  studentName: st,
+                                                  status: nextStatus,
+                                                })
+                                              }
+                                              title={
+                                                cell?.partnerName
+                                                  ? `За 1 ПК с ${cell.partnerName}`
+                                                  : status === 'waiting'
+                                                    ? 'Ожидает отметки студента (клик — отметить вручную)'
+                                                    : 'Клик для ручного переключения (+ / Н / О)'
+                                              }
+                                              className={`inline-flex items-center justify-center min-w-[30px] h-7 px-1.5 rounded border font-mono text-xs font-bold cursor-pointer ${badgeCls}`}
+                                            >
+                                              {label}
+                                            </button>
+                                            {cell?.partnerName && (
+                                              <div
+                                                className="text-[9px] font-mono text-[#7C8D9C] truncate max-w-[78px] mx-auto mt-0.5"
+                                                title={`В паре с ${cell.partnerName}`}
+                                              >
+                                                +1 ПК
+                                              </div>
+                                            )}
+                                          </td>
+                                        );
+                                      })}
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums">
+                                        {pct === null ? (
+                                          <span className="text-[#7C8D9C]">Идёт 1-я пара</span>
+                                        ) : (
+                                          <span
+                                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-bold ${
+                                              passThreshold
+                                                ? 'bg-[#1D2D21] border-[#4E7A45] text-[#CBEF9C]'
+                                                : 'bg-[#261E14] border-[#78572D] text-[#F3D3A7]'
+                                            }`}
+                                          >
+                                            <span>
+                                              {pct}% ({stSum.presentCount}/{stSum.finishedCount})
+                                            </span>
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-5 space-y-5">
+                      <form onSubmit={handleAddStudentsBulk} className="space-y-2.5">
+                        <label className="block text-xs font-mono text-[#8EA0B0]">
+                          Добавить студентов (каждое имя с новой строки)
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={bulkStudentsText}
+                          onChange={(e) => setBulkStudentsText(e.target.value)}
+                          placeholder={'Иванов Иван\nПетрова Мария\nСидоров Алексей'}
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded-lg px-3.5 py-2.5 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                        />
+                        <button
+                          type="submit"
+                          className="px-4 py-2 rounded-md bg-[#9ED164] text-[#111912] text-xs font-semibold hover:bg-[#B4E07F] cursor-pointer"
+                        >
+                          Добавить в группу
+                        </button>
+                      </form>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 pt-2">
+                        {activeRosterGroup.students.map((st) => {
+                          const accId = makeStudentAccountId(activeRosterGroup.name, st);
+                          const isRegistered = Boolean(studentAccounts[accId]);
+                          return (
+                            <div
+                              key={st}
+                              className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#11171D] border border-[#24303C] text-xs"
+                            >
+                              <div className="min-w-0 flex items-center gap-1.5">
+                                {isRegistered && (
+                                  <span title="Пароль задан" className="inline-flex shrink-0">
+                                    <Lock className="w-3 h-3 text-[#9ED164]" />
+                                  </span>
+                                )}
+                                <span className="truncate text-[#E6EDF3]">{st}</span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {isRegistered && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await resetStudentAccountPassword(accId);
+                                      setRosterSaveMsg(
+                                        `Пароль для «${st}» сброшен — студент сможет задать новый при входе.`
+                                      );
+                                      window.setTimeout(() => setRosterSaveMsg(null), 4000);
+                                    }}
+                                    className="px-1.5 py-0.5 rounded border border-[#344656] text-[10px] font-mono text-[#E5A454] hover:border-[#E5A454] cursor-pointer"
+                                    title="Сбросить пароль студента"
+                                  >
+                                    Сброс пароля
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveStudent(activeRosterGroup.id, st)}
+                                  className="text-[#7C8D9C] hover:text-[#E06C75] shrink-0 cursor-pointer"
+                                  title="Удалить студента"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-8 rounded-xl border border-[#24303C] bg-[#161E27] text-center text-sm text-[#8EA0B0]">

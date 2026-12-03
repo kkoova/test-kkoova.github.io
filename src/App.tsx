@@ -57,6 +57,15 @@ import {
   WheelSpinRecord,
 } from './services/courseService';
 import {
+  applyLiveAttendanceToGradebook,
+  AttendanceRecord,
+  AttendanceSecret,
+  AttendanceSession,
+  subscribeAttendanceRecords,
+  subscribeAttendanceSecrets,
+  subscribeAttendanceSessions,
+} from './services/attendanceService';
+import {
   PasswordResetRequest,
   readLocalStudentSession,
   saveLocalStudentSession,
@@ -87,6 +96,7 @@ import { BonusTaskView } from './components/BonusTaskView';
 import { AdhdZoneView } from './components/AdhdZoneView';
 import { GradeCasinoView } from './components/GradeCasinoView';
 import { StudentLoginPanel } from './components/StudentLoginPanel';
+import { StudentAttendanceBanner } from './components/StudentAttendanceBanner';
 import { CanvasProtectedText } from './components/CanvasProtectedText';
 
 type AppView =
@@ -195,6 +205,10 @@ export default function App() {
   const [bonusConfig, setBonusConfig] = useState<BonusConfig>(() => readLocalBonusConfig());
   const [aiSettings, setAiSettings] = useState<AiPrecheckSettings>(() => readLocalAiSettings());
   const [wheelSpins, setWheelSpins] = useState<WheelSpinRecord[]>([]);
+  const [attendanceSessions, setAttendanceSessions] = useState<AttendanceSession[]>([]);
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
+  const [attendanceSecrets, setAttendanceSecrets] = useState<Record<string, AttendanceSecret>>({});
+  const [attNowMs, setAttNowMs] = useState<number>(() => Date.now());
 
   // Active Student Test state
   const [activeTest, setActiveTest] = useState<TestDefinition | null>(null);
@@ -305,6 +319,9 @@ export default function App() {
     let unsubBonus = () => {};
     let unsubLabSubs = () => {};
     let unsubWheel = () => {};
+    let unsubAttSessions = () => {};
+    let unsubAttRecords = () => {};
+    let unsubAttSecrets = () => {};
 
     const reportBlocked = (colName: string) => (err: unknown) => {
       const code = (err as { code?: string })?.code;
@@ -338,6 +355,17 @@ export default function App() {
     if (isAdmin || view === 'casino' || view === 'admin') {
       unsubWheel = subscribeWheelSpins(setWheelSpins, reportBlocked('godot_wheel_spins'));
     }
+    if (isSignedIn || isAdmin) {
+      unsubAttSessions = subscribeAttendanceSessions(
+        setAttendanceSessions,
+        reportBlocked('godot_attendance_sessions')
+      );
+      unsubAttRecords = subscribeAttendanceRecords(
+        setAttendanceRecords,
+        reportBlocked('godot_attendance_records')
+      );
+      unsubAttSecrets = subscribeAttendanceSecrets(isAdmin, setAttendanceSecrets);
+    }
 
     return () => {
       unsubTel();
@@ -345,8 +373,20 @@ export default function App() {
       unsubBonus();
       unsubLabSubs();
       unsubWheel();
+      unsubAttSessions();
+      unsubAttRecords();
+      unsubAttSecrets();
     };
   }, [isAdmin, isSignedIn, view, profileOpen]);
+
+  // Live ticker when any attendance session is active so countdown & auto-'Н' update live
+  useEffect(() => {
+    const hasActiveAtt = attendanceSessions.some((s) => s.status === 'active');
+    if (!hasActiveAtt) return;
+    setAttNowMs(Date.now());
+    const id = window.setInterval(() => setAttNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [attendanceSessions]);
 
   const handleGitHubSignIn = async () => {
     setTeacherAuthError(null);
@@ -749,6 +789,18 @@ export default function App() {
     setHumanHoldProgress(0);
   };
 
+  const effectiveGradebook = useMemo(
+    () =>
+      applyLiveAttendanceToGradebook(
+        gradebook,
+        roster,
+        attendanceSessions,
+        attendanceRecords,
+        attNowMs
+      ),
+    [gradebook, roster, attendanceSessions, attendanceRecords, attNowMs]
+  );
+
   const groupNames = useMemo(() => roster.map((g) => g.name), [roster]);
   const userTestSessions = useMemo(() => {
     if (lockedStudent) {
@@ -818,7 +870,7 @@ export default function App() {
           tests={tests}
           questions={questions}
           projectGuide={projectGuide}
-          gradebook={gradebook}
+          gradebook={effectiveGradebook}
           allFeedback={allFeedback}
           bonusSubmissions={bonusSubmissions}
           labSubmissions={labSubmissions}
@@ -828,6 +880,10 @@ export default function App() {
           missions={missions}
           customDocs={customDocs}
           aiSettings={aiSettings}
+          attendanceSessions={attendanceSessions}
+          attendanceRecords={attendanceRecords}
+          attendanceSecrets={attendanceSecrets}
+          attNowMs={attNowMs}
           globalTimer={globalTimer}
           adminLabel={userLabel}
           onGradebookChange={setGradebook}
@@ -1090,6 +1146,16 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 flex flex-col">
+        {isSignedIn && lockedStudent && (view === 'course' || view === 'lesson' || view === 'project' || view === 'bonus' || view === 'test_start' || view === 'test_completed') && (
+          <StudentAttendanceBanner
+            studentName={lockedStudent.studentName}
+            groupName={lockedStudent.group}
+            roster={roster}
+            sessions={attendanceSessions}
+            records={attendanceRecords}
+            nowMs={attNowMs}
+          />
+        )}
         {!isSignedIn ? (
           <div className="flex-1 flex items-center justify-center px-4 sm:px-6 py-10">
             {!authInitialized ? (
@@ -1132,7 +1198,7 @@ export default function App() {
               (studentViewMode ? 'teacher_student_preview' : firebaseUser?.uid || null)
             }
             userName={userLabel}
-            labsCount={gradebook.labsCount || 6}
+            labsCount={effectiveGradebook.labsCount || 6}
             wheelSpins={wheelSpins}
             onDeleteSpin={(id) => void deleteWheelSpin(id)}
             onSignIn={() => setView('course')}
@@ -1142,7 +1208,7 @@ export default function App() {
         ) : view === 'project' ? (
           <ProjectGuideView
             guide={projectGuide}
-            gradebook={gradebook}
+            gradebook={effectiveGradebook}
             roster={roster}
             labSubmissions={labSubmissions}
             isAdmin={isAdmin}
@@ -1161,7 +1227,7 @@ export default function App() {
               missions={missions}
               fallbackName={userLabel}
               projectGuide={projectGuide}
-              gradebook={gradebook}
+              gradebook={effectiveGradebook}
               roster={roster}
               labSubmissions={labSubmissions}
               lockedStudent={lockedStudent}
@@ -1179,7 +1245,7 @@ export default function App() {
             docName={activeDoc}
             missions={missions}
             roster={roster}
-            gradebook={gradebook}
+            gradebook={effectiveGradebook}
             labSubmissions={labSubmissions}
             lockedStudent={lockedStudent}
             isAdmin={isAdmin}
@@ -1233,7 +1299,7 @@ export default function App() {
         email={studentSession ? `Группа ${studentSession.group}` : firebaseUser?.email || ''}
         photoUrl={studentSession ? null : firebaseUser?.photoURL || null}
         missions={missions}
-        gradebook={gradebook}
+        gradebook={effectiveGradebook}
         roster={roster}
         testSessions={userTestSessions}
         lockedStudent={lockedStudent}
