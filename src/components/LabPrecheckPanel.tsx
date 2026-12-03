@@ -187,6 +187,7 @@ interface LabPrecheckPanelProps {
   submitting: boolean;
   canSelectAuthors?: boolean;
   isPresentationWork?: boolean;
+  allowDirectSubmit?: boolean;
 }
 
 export const LabPrecheckPanel: React.FC<LabPrecheckPanelProps> = ({
@@ -201,6 +202,7 @@ export const LabPrecheckPanel: React.FC<LabPrecheckPanelProps> = ({
   submitting,
   canSelectAuthors = true,
   isPresentationWork = false,
+  allowDirectSubmit = false,
 }) => {
   const [checking, setChecking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -312,7 +314,7 @@ export const LabPrecheckPanel: React.FC<LabPrecheckPanelProps> = ({
             </span>
           </button>
 
-          {isPresentationWork && !acceptedReview && (
+          {(isPresentationWork || allowDirectSubmit) && !acceptedReview && (
             <button
               type="button"
               disabled={checking || submitting}
@@ -320,7 +322,9 @@ export const LabPrecheckPanel: React.FC<LabPrecheckPanelProps> = ({
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#9ED164] text-[#111912] text-xs font-bold hover:bg-[#B4E07F] transition-colors cursor-pointer disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>Отправить презентацию/ссылку</span>
+              <span>
+                {isPresentationWork ? 'Отправить презентацию/ссылку' : 'Сдать работу преподавателю'}
+              </span>
             </button>
           )}
         </div>

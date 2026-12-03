@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bot,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -22,9 +23,11 @@ import {
   Presentation,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Trash2,
   Unlock,
@@ -36,6 +39,9 @@ import {
 import { GroupRoster } from '../data/defaultRoster';
 import { ALL_DEFAULT_QUESTIONS, Question } from '../data/questions';
 import {
+  AiCompatPreset,
+  AiPrecheckSettings,
+  AiProviderType,
   BonusSubmission,
   deleteBonusSubmission,
   deleteFeedback,
@@ -43,7 +49,9 @@ import {
   deleteWheelSpin,
   doesSubmissionIncludeStudent,
   FeedbackEntry,
+  fetchServerAiKeyStatus,
   getSubmissionAuthors,
+  GigaChatScope,
   GlobalTimerState,
   LabAiReview,
   LabSubmission,
@@ -52,7 +60,9 @@ import {
   returnLabWorkByTeacher,
   reviewLabSubmission,
   runLabPrecheck,
+  saveAiSettings,
   saveLabAiReview,
+  ServerAiKeyStatus,
   stopGlobalTimer,
   triggerGlobalTimer,
   WheelSpinRecord,
@@ -331,6 +341,7 @@ interface AdminDashboardProps {
   passwordResetRequests: PasswordResetRequest[];
   missions: Mission[];
   customDocs: Record<string, LessonData>;
+  aiSettings: AiPrecheckSettings;
   globalTimer: GlobalTimerState | null;
   adminLabel: string;
   onGradebookChange: (next: GradebookConfig) => void;
@@ -358,6 +369,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   passwordResetRequests = [],
   missions,
   customDocs,
+  aiSettings,
   globalTimer,
   adminLabel,
   onGradebookChange,
@@ -416,6 +428,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [returnComment, setReturnComment] = useState<string>('');
   const [checkingSubId, setCheckingSubId] = useState<string | null>(null);
   const [subCheckErrorMap, setSubCheckErrorMap] = useState<Record<string, string>>({});
+  const [aiPanelOpen, setAiPanelOpen] = useState<boolean>(false);
+  const [aiDraft, setAiDraft] = useState<AiPrecheckSettings>(aiSettings);
+  const [aiSaving, setAiSaving] = useState<boolean>(false);
+  const [aiSaveMsg, setAiSaveMsg] = useState<string | null>(null);
+  const [serverKeyStatus, setServerKeyStatus] = useState<ServerAiKeyStatus | null>(null);
+  const [loadingKeyStatus, setLoadingKeyStatus] = useState<boolean>(false);
+
+  useEffect(() => {
+    setAiDraft(aiSettings);
+  }, [aiSettings]);
+
+  const refreshServerKeys = async () => {
+    setLoadingKeyStatus(true);
+    try {
+      const status = await fetchServerAiKeyStatus();
+      setServerKeyStatus(status);
+    } catch {
+      setServerKeyStatus(null);
+    } finally {
+      setLoadingKeyStatus(false);
+    }
+  };
+
+  useEffect(() => {
+    if (aiPanelOpen && !serverKeyStatus) {
+      void refreshServerKeys();
+    }
+  }, [aiPanelOpen, serverKeyStatus]);
+
+  const handleSaveAiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiSaving(true);
+    setAiSaveMsg(null);
+    try {
+      await saveAiSettings(aiDraft);
+      setAiSaveMsg('Способ подключения и параметры проверки сохранены в БД.');
+    } catch {
+      setAiSaveMsg('Сохранено локально (проверьте права записи Firestore).');
+    } finally {
+      setAiSaving(false);
+      window.setTimeout(() => setAiSaveMsg(null), 4000);
+    }
+  };
   const [gradebookReturnModal, setGradebookReturnModal] = useState<{
     group: string;
     studentName: string;
@@ -2372,42 +2427,339 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
 
-                <div className="inline-flex p-1 rounded-lg bg-[#101613] border border-[#26352C]">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setSubmissionFilter('pending')}
-                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
-                      submissionFilter === 'pending'
-                        ? 'bg-[#25362B] text-[#CBEF9C]'
-                        : 'text-[#8EA0B0] hover:text-white'
+                    onClick={() => setAiPanelOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                      aiPanelOpen
+                        ? 'border-[#9ED164] bg-[#213124] text-[#CBEF9C]'
+                        : 'border-[#2E4235] bg-[#101613] text-[#9FB0C0] hover:text-white hover:border-[#5D8247]'
                     }`}
                   >
-                    На проверке ({pendingLabCount})
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>
+                      Подключение ИИ:{' '}
+                      <strong className="text-white">
+                        {aiSettings.provider === 'gemini'
+                          ? 'Gemini'
+                          : aiSettings.provider === 'gigachat'
+                            ? 'GigaChat'
+                            : aiSettings.provider === 'openai_compat'
+                              ? aiSettings.compatPreset
+                              : 'Без ИИ'}
+                      </strong>
+                    </span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubmissionFilter('returned')}
-                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
-                      submissionFilter === 'returned'
-                        ? 'bg-[#3B2125] text-[#FFB8BE]'
-                        : 'text-[#8EA0B0] hover:text-white'
-                    }`}
-                  >
-                    На доработке ({returnedLabCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubmissionFilter('all')}
-                    className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
-                      submissionFilter === 'all'
-                        ? 'bg-[#25362B] text-[#CBEF9C]'
-                        : 'text-[#8EA0B0] hover:text-white'
-                    }`}
-                  >
-                    Все ({labSubmissions.length})
-                  </button>
+
+                  <div className="inline-flex p-1 rounded-lg bg-[#101613] border border-[#26352C]">
+                    <button
+                      type="button"
+                      onClick={() => setSubmissionFilter('pending')}
+                      className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                        submissionFilter === 'pending'
+                          ? 'bg-[#25362B] text-[#CBEF9C]'
+                          : 'text-[#8EA0B0] hover:text-white'
+                      }`}
+                    >
+                      На проверке ({pendingLabCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubmissionFilter('returned')}
+                      className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                        submissionFilter === 'returned'
+                          ? 'bg-[#3B2125] text-[#FFB8BE]'
+                          : 'text-[#8EA0B0] hover:text-white'
+                      }`}
+                    >
+                      На доработке ({returnedLabCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubmissionFilter('all')}
+                      className={`px-3 py-1.5 rounded text-xs font-medium cursor-pointer ${
+                        submissionFilter === 'all'
+                          ? 'bg-[#25362B] text-[#CBEF9C]'
+                          : 'text-[#8EA0B0] hover:text-white'
+                      }`}
+                    >
+                      Все ({labSubmissions.length})
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {aiPanelOpen && (
+                <form
+                  onSubmit={handleSaveAiConfig}
+                  className="p-5 border-b border-[#24322B] bg-[#10161B] space-y-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 font-mono text-[#9ED164] font-semibold">
+                        <Bot className="w-4 h-4" />
+                        <span>Настройка способа проверки и провайдера ИИ (сохраняется в БД)</span>
+                      </div>
+                      <p className="text-[#9FB0C0] max-w-2xl leading-relaxed">
+                        Выбор провайдера, модель, строгость и режим проверки хранятся в Firestore и применяются сразу. Сами секретные ключи нельзя хранить в клиентской БД (чтобы студенты не увидели их в браузере), поэтому они подключаются на сервере через Settings → Secrets.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={loadingKeyStatus}
+                      onClick={() => void refreshServerKeys()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#344656] bg-[#161E27] text-[#D7E0E8] hover:border-[#9ED164] cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingKeyStatus ? 'animate-spin' : ''}`} />
+                      <span>Проверить ключи сервера</span>
+                    </button>
+                  </div>
+
+                  {/* Read-only server secret status chips */}
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span className="text-[#8EA0B0]">Секреты на сервере:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded border ${
+                        serverKeyStatus?.gemini
+                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                      }`}
+                    >
+                      GEMINI_API_KEY: {serverKeyStatus ? (serverKeyStatus.gemini ? 'задан' : 'не задан') : '…'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded border ${
+                        serverKeyStatus?.gigachat
+                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                      }`}
+                    >
+                      GIGACHAT_AUTH_KEY: {serverKeyStatus ? (serverKeyStatus.gigachat ? 'задан' : 'не задан') : '…'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded border ${
+                        serverKeyStatus?.openaiCompat
+                          ? 'border-[#4E7A45] bg-[#1D2D21] text-[#CBEF9C]'
+                          : 'border-[#344656] bg-[#161E27] text-[#8EA0B0]'
+                      }`}
+                    >
+                      AI_COMPAT_API_KEY: {serverKeyStatus ? (serverKeyStatus.openaiCompat ? 'задан' : 'не задан') : '…'}
+                    </span>
+                  </div>
+
+                  {/* Provider selector cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {(
+                      [
+                        {
+                          id: 'gemini',
+                          title: 'Gemini API',
+                          desc: 'Быстрая проверка через GEMINI_API_KEY',
+                        },
+                        {
+                          id: 'gigachat',
+                          title: 'Сбер GigaChat',
+                          desc: 'Через GIGACHAT_AUTH_KEY (OAuth)',
+                        },
+                        {
+                          id: 'openai_compat',
+                          title: 'Groq / OpenRouter / DeepSeek',
+                          desc: 'Через AI_COMPAT_API_KEY',
+                        },
+                        {
+                          id: 'static_only',
+                          title: 'Локально без ИИ',
+                          desc: 'Анализ сцен и кода без API-ключей',
+                        },
+                      ] as { id: AiProviderType; title: string; desc: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAiDraft({ ...aiDraft, provider: opt.id })}
+                        className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                          aiDraft.provider === opt.id
+                            ? 'border-[#9ED164] bg-[#1B2A20] text-white'
+                            : 'border-[#24303C] bg-[#141B22] text-[#9FB0C0] hover:border-[#3A4D5E]'
+                        }`}
+                      >
+                        <div className="font-bold">{opt.title}</div>
+                        <div className="text-[11px] opacity-80 mt-0.5">{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Provider-specific DB config fields */}
+                  {aiDraft.provider === 'gigachat' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg border border-[#24303C] bg-[#141B22]">
+                      <div>
+                        <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                          Тариф / Scope GigaChat
+                        </label>
+                        <select
+                          value={aiDraft.gigachatScope}
+                          onChange={(e) =>
+                            setAiDraft({
+                              ...aiDraft,
+                              gigachatScope: e.target.value as GigaChatScope,
+                            })
+                          }
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                        >
+                          <option value="GIGACHAT_API_PERS">GIGACHAT_API_PERS (Физлицо / бесплатный пакет)</option>
+                          <option value="GIGACHAT_API_B2B">GIGACHAT_API_B2B (Бизнес)</option>
+                          <option value="GIGACHAT_API_CORP">GIGACHAT_API_CORP (Корпоративный)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                          Модель GigaChat
+                        </label>
+                        <input
+                          type="text"
+                          value={aiDraft.gigachatModel}
+                          onChange={(e) =>
+                            setAiDraft({ ...aiDraft, gigachatModel: e.target.value })
+                          }
+                          placeholder="GigaChat"
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {aiDraft.provider === 'openai_compat' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg border border-[#24303C] bg-[#141B22]">
+                      <div>
+                        <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                          Провайдер (подключён через AI_COMPAT_API_KEY)
+                        </label>
+                        <select
+                          value={aiDraft.compatPreset}
+                          onChange={(e) => {
+                            const preset = e.target.value as AiCompatPreset;
+                            const defaultModels: Record<AiCompatPreset, string> = {
+                              groq: 'llama-3.3-70b-versatile',
+                              openrouter: 'qwen/qwen-2.5-coder-32b-instruct:free',
+                              deepseek: 'deepseek-chat',
+                              yandex: 'gpt://<folder_id>/yandexgpt-lite/latest',
+                            };
+                            setAiDraft({
+                              ...aiDraft,
+                              compatPreset: preset,
+                              compatModel: defaultModels[preset],
+                            });
+                          }}
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                        >
+                          <option value="groq">Groq (api.groq.com)</option>
+                          <option value="openrouter">OpenRouter (openrouter.ai)</option>
+                          <option value="deepseek">DeepSeek (api.deepseek.com)</option>
+                          <option value="yandex">Yandex AI Studio (llm.api.cloud.yandex.net)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-mono text-[11px] text-[#8EA0B0] mb-1">
+                          Имя модели
+                        </label>
+                        <input
+                          type="text"
+                          value={aiDraft.compatModel}
+                          onChange={(e) =>
+                            setAiDraft({ ...aiDraft, compatModel: e.target.value })
+                          }
+                          placeholder="llama-3.3-70b-versatile"
+                          className="w-full bg-[#0F141A] border border-[#344656] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#9ED164]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Common check policy fields stored in DB */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
+                    <div className="md:col-span-4 space-y-2 p-3 rounded-lg border border-[#24303C] bg-[#141B22]">
+                      <label className="flex items-center gap-2 cursor-pointer text-white font-medium">
+                        <input
+                          type="checkbox"
+                          checked={aiDraft.studentPrecheckEnabled}
+                          onChange={(e) =>
+                            setAiDraft({
+                              ...aiDraft,
+                              studentPrecheckEnabled: e.target.checked,
+                            })
+                          }
+                          className="accent-[#9ED164]"
+                        />
+                        <span>Обязательная проверка для студентов</span>
+                      </label>
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[#8EA0B0] mb-1">
+                          <span>Порог тревоги по ИИ-коду</span>
+                          <span className="text-[#E5A454] tabular-nums">{aiDraft.aiThresholdPercent}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={35}
+                          max={95}
+                          step={5}
+                          value={aiDraft.aiThresholdPercent}
+                          onChange={(e) =>
+                            setAiDraft({
+                              ...aiDraft,
+                              aiThresholdPercent: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-[#9ED164]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="md:col-span-8 space-y-1.5">
+                      <label className="block font-mono text-[11px] text-[#8EA0B0]">
+                        Дополнительные критерии преподавателя (необязательно)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={aiDraft.customTeacherCriteria}
+                        onChange={(e) =>
+                          setAiDraft({
+                            ...aiDraft,
+                            customTeacherCriteria: e.target.value,
+                          })
+                        }
+                        placeholder="Например: обязательно снижай балл, если нет коммитов или комментарии в коде на английском от ChatGPT"
+                        className="w-full bg-[#0F141A] border border-[#344656] rounded-lg px-3 py-2 text-xs text-white placeholder-[#6C7E8E] focus:outline-none focus:border-[#9ED164]"
+                      />
+                    </div>
+                  </div>
+
+                  {aiSaveMsg && (
+                    <div className="p-2.5 rounded border border-[#5D8247] bg-[#1D2D21] text-[#CBEF9C]">
+                      {aiSaveMsg}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAiPanelOpen(false)}
+                      className="px-3.5 py-2 rounded-md border border-[#344656] text-[#9FB0C0] hover:text-white cursor-pointer"
+                    >
+                      Закрыть
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={aiSaving}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#9ED164] text-[#111912] font-bold hover:bg-[#B4E07F] cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{aiSaving ? 'Сохранение...' : 'Сохранить настройки в БД'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <div className="divide-y divide-[#202B24] max-h-[540px] overflow-y-auto">
                 {visibleLabSubmissions.length === 0 ? (

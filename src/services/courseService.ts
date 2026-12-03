@@ -158,6 +158,178 @@ const LOCAL_BONUS_KEY = 'mobile_godot_bonus_submissions_v1';
 const LOCAL_LAB_SUBMISSIONS_KEY = 'mobile_godot_lab_submissions_v1';
 const LOCAL_BONUS_CONFIG_KEY = 'mobile_godot_bonus_config_v1';
 const LOCAL_WHEEL_SPINS_KEY = 'mobile_godot_wheel_spins_v1';
+const LOCAL_AI_SETTINGS_KEY = 'mobile_godot_ai_settings_v1';
+
+export type AiProviderType = 'gemini' | 'gigachat' | 'openai_compat' | 'static_only';
+export type AiCompatPreset = 'groq' | 'openrouter' | 'deepseek' | 'yandex';
+export type GigaChatScope = 'GIGACHAT_API_PERS' | 'GIGACHAT_API_B2B' | 'GIGACHAT_API_CORP';
+
+export interface AiPrecheckSettings {
+  provider: AiProviderType;
+  gigachatScope: GigaChatScope;
+  gigachatModel: string;
+  compatPreset: AiCompatPreset;
+  compatModel: string;
+  studentPrecheckEnabled: boolean;
+  aiThresholdPercent: number;
+  customTeacherCriteria: string;
+  updatedAtMs: number;
+}
+
+export interface ServerAiKeyStatus {
+  gemini: boolean;
+  gigachat: boolean;
+  openaiCompat: boolean;
+}
+
+export const DEFAULT_AI_PRECHECK_SETTINGS: AiPrecheckSettings = {
+  provider: 'gemini',
+  gigachatScope: 'GIGACHAT_API_PERS',
+  gigachatModel: 'GigaChat',
+  compatPreset: 'groq',
+  compatModel: 'llama-3.3-70b-versatile',
+  studentPrecheckEnabled: true,
+  aiThresholdPercent: 70,
+  customTeacherCriteria: '',
+  updatedAtMs: 0,
+};
+
+function normalizeAiSettings(raw: unknown): AiPrecheckSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const provider: AiProviderType =
+    obj.provider === 'gigachat' ||
+    obj.provider === 'openai_compat' ||
+    obj.provider === 'static_only'
+      ? obj.provider
+      : 'gemini';
+  const gigachatScope: GigaChatScope =
+    obj.gigachatScope === 'GIGACHAT_API_B2B' || obj.gigachatScope === 'GIGACHAT_API_CORP'
+      ? obj.gigachatScope
+      : 'GIGACHAT_API_PERS';
+  const compatPreset: AiCompatPreset =
+    obj.compatPreset === 'openrouter' ||
+    obj.compatPreset === 'deepseek' ||
+    obj.compatPreset === 'yandex'
+      ? obj.compatPreset
+      : 'groq';
+
+  const thresholdRaw = Number(obj.aiThresholdPercent);
+  const aiThresholdPercent = Number.isFinite(thresholdRaw)
+    ? Math.max(30, Math.min(95, Math.round(thresholdRaw)))
+    : DEFAULT_AI_PRECHECK_SETTINGS.aiThresholdPercent;
+
+  return {
+    provider,
+    gigachatScope,
+    gigachatModel:
+      typeof obj.gigachatModel === 'string' && obj.gigachatModel.trim()
+        ? obj.gigachatModel.trim().slice(0, 80)
+        : DEFAULT_AI_PRECHECK_SETTINGS.gigachatModel,
+    compatPreset,
+    compatModel:
+      typeof obj.compatModel === 'string' && obj.compatModel.trim()
+        ? obj.compatModel.trim().slice(0, 120)
+        : DEFAULT_AI_PRECHECK_SETTINGS.compatModel,
+    studentPrecheckEnabled:
+      typeof obj.studentPrecheckEnabled === 'boolean' ? obj.studentPrecheckEnabled : true,
+    aiThresholdPercent,
+    customTeacherCriteria:
+      typeof obj.customTeacherCriteria === 'string'
+        ? obj.customTeacherCriteria.slice(0, 600)
+        : '',
+    updatedAtMs: typeof obj.updatedAtMs === 'number' ? obj.updatedAtMs : 0,
+  };
+}
+
+export function readLocalAiSettings(): AiPrecheckSettings {
+  try {
+    const raw = localStorage.getItem(LOCAL_AI_SETTINGS_KEY);
+    return raw ? normalizeAiSettings(JSON.parse(raw)) : DEFAULT_AI_PRECHECK_SETTINGS;
+  } catch {
+    return DEFAULT_AI_PRECHECK_SETTINGS;
+  }
+}
+
+function writeLocalAiSettings(settings: AiPrecheckSettings) {
+  try {
+    localStorage.setItem(LOCAL_AI_SETTINGS_KEY, JSON.stringify(settings));
+    getCourseChannel()?.postMessage({ kind: 'ai_settings_update', settings });
+  } catch {
+    // ignore
+  }
+}
+
+export function subscribeAiSettings(
+  onUpdate: (settings: AiPrecheckSettings) => void
+): () => void {
+  onUpdate(readLocalAiSettings());
+
+  const unsubFirestore = onSnapshot(
+    doc(db, 'godot_test_config', 'ai_settings'),
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data();
+        if (typeof data?.configJson === 'string') {
+          try {
+            const parsed = normalizeAiSettings(JSON.parse(data.configJson));
+            writeLocalAiSettings(parsed);
+            onUpdate(parsed);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+    () => {
+      // keep local
+    }
+  );
+
+  const ch = getCourseChannel();
+  const handleChannel = (ev: MessageEvent) => {
+    if (ev.data?.kind === 'ai_settings_update' && ev.data.settings) {
+      onUpdate(normalizeAiSettings(ev.data.settings));
+    }
+  };
+  ch?.addEventListener('message', handleChannel);
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key === LOCAL_AI_SETTINGS_KEY) {
+      onUpdate(readLocalAiSettings());
+    }
+  };
+  window.addEventListener('storage', handleStorage);
+
+  return () => {
+    unsubFirestore();
+    ch?.removeEventListener('message', handleChannel);
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
+export async function saveAiSettings(settings: AiPrecheckSettings): Promise<AiPrecheckSettings> {
+  const normalized = normalizeAiSettings({ ...settings, updatedAtMs: Date.now() });
+  writeLocalAiSettings(normalized);
+  await setDoc(doc(db, 'godot_test_config', 'ai_settings'), {
+    configJson: JSON.stringify(normalized),
+    updatedAtMs: normalized.updatedAtMs,
+  });
+  return normalized;
+}
+
+export async function fetchServerAiKeyStatus(): Promise<ServerAiKeyStatus> {
+  const res = await fetch('/api/health', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error('Сервер проверки недоступен.');
+  }
+  const data = (await res.json()) as { keys?: Partial<ServerAiKeyStatus>; aiConfigured?: boolean };
+  return {
+    gemini: Boolean(data?.keys?.gemini ?? data?.aiConfigured),
+    gigachat: Boolean(data?.keys?.gigachat),
+    openaiCompat: Boolean(data?.keys?.openaiCompat),
+  };
+}
+
 const COURSE_CHANNEL_NAME = 'mobile_godot_course_sync_v1';
 
 let courseChannel: BroadcastChannel | null = null;

@@ -34,6 +34,7 @@ import {
   ViolationType,
 } from './services/telemetryService';
 import {
+  AiPrecheckSettings,
   BonusConfig,
   BonusSubmission,
   deleteWheelSpin,
@@ -42,7 +43,9 @@ import {
   LabSubmission,
   LessonData,
   Mission,
+  readLocalAiSettings,
   readLocalBonusConfig,
+  subscribeAiSettings,
   subscribeAllFeedback,
   subscribeBonusConfig,
   subscribeBonusSubmissions,
@@ -190,6 +193,7 @@ export default function App() {
   const [bonusSubmissions, setBonusSubmissions] = useState<BonusSubmission[]>([]);
   const [labSubmissions, setLabSubmissions] = useState<LabSubmission[]>([]);
   const [bonusConfig, setBonusConfig] = useState<BonusConfig>(() => readLocalBonusConfig());
+  const [aiSettings, setAiSettings] = useState<AiPrecheckSettings>(() => readLocalAiSettings());
   const [wheelSpins, setWheelSpins] = useState<WheelSpinRecord[]>([]);
 
   // Active Student Test state
@@ -260,10 +264,12 @@ export default function App() {
     const unsubMissions = subscribeMissions(setMissions, setMissionsError);
     const unsubDocs = subscribeCustomDocs(setCustomDocs);
     const unsubBonusCfg = subscribeBonusConfig(setBonusConfig);
+    const unsubAiSettings = subscribeAiSettings(setAiSettings);
     return () => {
       unsubMissions();
       unsubDocs();
       unsubBonusCfg();
+      unsubAiSettings();
     };
   }, []);
 
@@ -821,6 +827,7 @@ export default function App() {
           passwordResetRequests={passwordResetRequests}
           missions={missions}
           customDocs={customDocs}
+          aiSettings={aiSettings}
           globalTimer={globalTimer}
           adminLabel={userLabel}
           onGradebookChange={setGradebook}
@@ -1139,6 +1146,7 @@ export default function App() {
             roster={roster}
             labSubmissions={labSubmissions}
             isAdmin={isAdmin}
+            studentPrecheckEnabled={aiSettings.studentPrecheckEnabled}
             defaultStudentHint={studentViewMode ? null : firebaseUser?.displayName || null}
             lockedStudent={lockedStudent}
             onBack={() => setView('course')}
@@ -1175,6 +1183,7 @@ export default function App() {
             labSubmissions={labSubmissions}
             lockedStudent={lockedStudent}
             isAdmin={isAdmin}
+            studentPrecheckEnabled={aiSettings.studentPrecheckEnabled}
             onBack={() => setView('course')}
           />
         ) : view === 'test_completed' && gradeResult && activeSession ? (

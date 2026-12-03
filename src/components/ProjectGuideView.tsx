@@ -380,6 +380,7 @@ interface ProjectGuideViewProps {
   roster: GroupRoster[];
   labSubmissions?: LabSubmission[];
   isAdmin: boolean;
+  studentPrecheckEnabled?: boolean;
   defaultStudentHint?: string | null;
   lockedStudent?: { group: string; studentName: string } | null;
   onBack: () => void;
@@ -434,6 +435,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
   roster,
   labSubmissions = [],
   isAdmin,
+  studentPrecheckEnabled = true,
   defaultStudentHint,
   lockedStudent = null,
   onBack,
@@ -1152,6 +1154,7 @@ export const ProjectGuideView: React.FC<ProjectGuideViewProps> = ({
                   submitting={submittingWork}
                   canSelectAuthors={Boolean(lockedStudent)}
                   isPresentationWork={workKey === 'project_defense'}
+                  allowDirectSubmit={!studentPrecheckEnabled}
                 />
 
                 {workSubmitErr && <div className="text-xs text-[#FFB8BE]">{workSubmitErr}</div>}

@@ -41,6 +41,7 @@ interface LessonViewProps {
   labSubmissions: LabSubmission[];
   lockedStudent: { group: string; studentName: string } | null;
   isAdmin: boolean;
+  studentPrecheckEnabled?: boolean;
   onBack: () => void;
 }
 
@@ -75,6 +76,7 @@ export const LessonView: React.FC<LessonViewProps> = ({
   labSubmissions,
   lockedStudent,
   isAdmin,
+  studentPrecheckEnabled = true,
   onBack,
 }) => {
   const [lesson, setLesson] = useState<LessonData | null>(null);
@@ -762,6 +764,7 @@ export const LessonView: React.FC<LessonViewProps> = ({
               submitting={submitting}
               canSelectAuthors={Boolean(activeGroup && activeAuthor1)}
               isPresentationWork={workMeta.workKey === 'project_defense'}
+              allowDirectSubmit={!studentPrecheckEnabled}
             />
 
             {submitErr && (
